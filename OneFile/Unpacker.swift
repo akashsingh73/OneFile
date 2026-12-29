@@ -591,7 +591,14 @@ final class Unpacker: @unchecked Sendable {
                     fail(ArchiveDecoder.endsEarly)
                 }
             } else if entriesSeen == 0 && !single {
-                if case .file = source { fail("There's nothing in this tar file.") }
+                if case .file = source {
+                    fail("There's nothing in this tar file.")
+                } else {
+                    fail(ArchiveDecoder.endsEarly)
+                }
+            } else if case .stream = source {
+                // A stream must end with tar's end-of-archive marker (two zero blocks).
+                fail(ArchiveDecoder.endsEarly)
             }
         case .single(let fd):
             finishSingle(fd)
@@ -646,6 +653,10 @@ final class Unpacker: @unchecked Sendable {
         }
 
         if let pendingSize { size = pendingSize }
+        guard size >= 0, size <= Int64.max - 511 else {
+            fail("This tar file is damaged: an entry has an impossible size.")
+            return false
+        }
         let path = pendingPath ?? TarHeader.path(h)
         let link = pendingLink ?? TarHeader.string(h + 157, 100)
         let mtime = pendingTime ?? timespec(tv_sec: Int(TarHeader.number(h + 136, 12) ?? 0), tv_nsec: 0)
@@ -768,7 +779,12 @@ final class Unpacker: @unchecked Sendable {
                 switch key {
                 case "path": pendingPath = value
                 case "linkpath": pendingLink = value
-                case "size": pendingSize = Int64(value)
+                case "size":
+                    if let parsed = Int64(value), parsed >= 0, parsed <= Int64.max - 511 {
+                        pendingSize = parsed
+                    } else {
+                        pendingSize = -1
+                    }
                 case "mtime": pendingTime = Self.time(value)
                 default: if key.hasPrefix("GNU.sparse.") { pendingSparse = true }
                 }
@@ -990,27 +1006,30 @@ final class Unpacker: @unchecked Sendable {
 
     // MARK: Folders
 
-    /// Makes the folder, and any it's in, if they aren't there yet.
+    /// Makes the folder, and any it's in, if they aren't there yet (iteratively, so very deep
+    /// paths can't overflow a worker thread's stack).
     private func ensureFolder(_ relative: String) -> Bool {
         if knownFolders.contains(relative) { return true }
-        if let slash = relative.lastIndex(of: "/") {
-            guard ensureFolder(String(relative[..<slash])) else { return false }
-        }
-        if relative.withCString({ mkdirat(root, $0, 0o755) }) == 0 {
-            madeFolders += 1
-            state.withLock { $0.progress.folders += 1 }
-        } else {
-            let code = errno
-            var info = stat()
-            guard code == EEXIST, relative.withCString({ fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
-                  info.st_mode & S_IFMT == S_IFDIR else {
-                if code == ENOSPC { fail(Self.diskFull) }
-                problem(relative, code == EEXIST ? "Couldn't make this folder: a file with its name is in the way."
-                                                 : "Couldn't make this folder: \(Packer.message(code)).")
-                return false
+        var current = ""
+        for component in relative.split(separator: "/") {
+            current = current.isEmpty ? String(component) : current + "/" + component
+            if knownFolders.contains(current) { continue }
+            if current.withCString({ mkdirat(root, $0, 0o755) }) == 0 {
+                madeFolders += 1
+                state.withLock { $0.progress.folders += 1 }
+            } else {
+                let code = errno
+                var info = stat()
+                guard code == EEXIST, current.withCString({ fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+                      info.st_mode & S_IFMT == S_IFDIR else {
+                    if code == ENOSPC { fail(Self.diskFull) }
+                    problem(current, code == EEXIST ? "Couldn't make this folder: a file with its name is in the way."
+                                                    : "Couldn't make this folder: \(Packer.message(code)).")
+                    return false
+                }
             }
+            knownFolders.insert(current)
         }
-        knownFolders.insert(relative)
         return true
     }
 

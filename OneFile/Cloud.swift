@@ -81,12 +81,13 @@ enum S3Service: String, CaseIterable, Identifiable, Sendable {
     var pathStyle: Bool { self != .aws }
 
     static func guess(_ endpoint: String) -> S3Service? {
-        let host = URL(string: endpoint)?.host ?? endpoint
-        if host.hasSuffix("amazonaws.com") { return .aws }
-        if host.hasSuffix("r2.cloudflarestorage.com") { return .r2 }
-        if host.hasSuffix("backblazeb2.com") { return .b2 }
+        let host = (URL(string: endpoint)?.host ?? endpoint).lowercased()
+        func matches(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
+        if matches("amazonaws.com") { return .aws }
+        if matches("r2.cloudflarestorage.com") { return .r2 }
+        if matches("backblazeb2.com") { return .b2 }
         if host == "storage.googleapis.com" { return .gcs }
-        if host.hasSuffix("wasabisys.com") { return .wasabi }
+        if matches("wasabisys.com") { return .wasabi }
         return nil
     }
 }
@@ -103,6 +104,15 @@ enum CloudStore {
     @discardableResult
     static func change(_ body: (inout [CloudAccount]) -> Void) -> [CloudAccount] {
         try? FileManager.default.createDirectory(at: BackupStore.folder, withIntermediateDirectories: true)
+        let lock = open(BackupStore.folder.appendingPathComponent("Clouds.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else {
+            if lock >= 0 { close(lock) }
+            return load()
+        }
+        defer {
+            flock(lock, LOCK_UN)
+            close(lock)
+        }
         var accounts = load()
         body(&accounts)
         let encoder = JSONEncoder()
@@ -125,7 +135,9 @@ enum Keychain {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecAttrAccount as String: name]
         let data = Data(secret.utf8)
-        if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess { return true }
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
         var adding = query
         adding[kSecValueData as String] = data
         adding[kSecAttrLabel as String] = "OneFile cloud"
@@ -183,7 +195,9 @@ enum Cloud {
             guard let secret = Keychain.get(account.secretName) else {
                 return .failure(CloudError(message: "The secret key for “\(account.name)” isn't in the Keychain: remove the account (Settings › Cloud) and add it again."))
             }
-            guard let endpoint = URL(string: account.endpoint), endpoint.host != nil else {
+            guard let endpoint = URL(string: account.endpoint),
+                  let scheme = endpoint.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  endpoint.host != nil else {
                 return .failure(CloudError(message: "“\(account.endpoint)” isn't an address."))
             }
             let bucket = S3Bucket(endpoint: endpoint, bucket: account.bucket, pathStyle: account.pathStyle,
@@ -216,11 +230,14 @@ enum Cloud {
         }
         let region = environment["AWS_REGION"] ?? environment["AWS_DEFAULT_REGION"] ?? "us-east-1"
         let custom = environment["AWS_ENDPOINT_URL_S3"] ?? environment["AWS_ENDPOINT_URL"]
-        guard let endpoint = URL(string: custom ?? S3Service.aws.endpoint(region: region)) else {
+        guard let endpoint = URL(string: custom ?? S3Service.aws.endpoint(region: region)),
+              let scheme = endpoint.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              endpoint.host != nil else {
             return .failure(CloudError(message: "AWS_ENDPOINT_URL isn't an address."))
         }
         return .success(S3Bucket(endpoint: endpoint, bucket: bucket, pathStyle: custom != nil,
-                                 signer: SigV4(accessKey: key, secretKey: secret, region: region)))
+                                 signer: SigV4(accessKey: key, secretKey: secret, region: region,
+                                               sessionToken: environment["AWS_SESSION_TOKEN"])))
     }
 
     /// Whether a name is an archive (or a part of one) OneFile can open.
@@ -247,7 +264,7 @@ enum Cloud {
     /// An archive in the cloud, to open like a file (with all its parts, if it was split).
     static func open(_ item: CloudItem, in place: CloudPlace, among items: [CloudItem]? = nil) -> URL {
         var parts = [item]
-        if SplitParts.isPartName(item.name), item.name.hasSuffix(".001") {
+        if SplitParts.isPartName(item.name) {
             let stem = String(item.name.dropLast(4))
             let all: [CloudItem]
             if let items {
@@ -258,10 +275,12 @@ enum Cloud {
                 case .drive(let drive, let folderID): all = (try? drive.list(folderID: folderID).get()) ?? []
                 }
             }
-            for number in 2...999 {
+            var found: [CloudItem] = []
+            for number in 1...999 {
                 guard let next = all.first(where: { $0.name == stem + String(format: ".%03d", number) }) else { break }
-                parts.append(next)
+                found.append(next)
             }
+            if !found.isEmpty { parts = found }
         }
         let objects: [RemoteObject]
         switch place {
@@ -437,12 +456,12 @@ final class CloudPack: @unchecked Sendable {
         state.withLock { if $0.failure == nil { $0.failure = message } }
     }
 
-    /// A piece's size: at least 16 MB, and big enough that S3's 10,000 pieces hold the whole tar
-    /// (which the compressed archive never outgrows).
-    static func pieceSize(for totals: Packer.Totals?, floor: Int64 = 16 << 20) -> Int64 {
-        guard let totals else { return floor }
+    /// A piece's size: at least 16 MB, capped at 256 MB (well under S3's 5 GiB limit), and big
+    /// enough that S3's 10,000 pieces hold the archive. Drive uses the floor size.
+    static func pieceSize(for totals: Packer.Totals?, floor: Int64 = 16 << 20, s3: Bool = true) -> Int64 {
+        guard s3, let totals else { return floor }
         let needed = ((totals.archiveBytes / 9_000 + (1 << 20)) >> 20) << 20
-        return max(floor, needed)
+        return min(max(floor, needed), 256 << 20)
     }
 
     /// Reads exactly `count` bytes at `offset`.
@@ -542,7 +561,7 @@ final class CloudPack: @unchecked Sendable {
             let progress = packer.progress()
             if descriptor.withLock({ $0 }) >= 0 && outcome == nil {
                 // Whole pieces, keeping back at least a byte: the last piece is sent once the size is known.
-                let size = Self.pieceSize(for: progress.totals, floor: pieceFloor)
+                let size = Self.pieceSize(for: progress.totals, floor: pieceFloor, s3: sender.parallel > 1)
                 while progress.outputBytes - offset > size {
                     guard pieces.push(Piece(number: number, offset: offset, length: Int(size), total: nil)) else { break }
                     number += 1
@@ -556,7 +575,7 @@ final class CloudPack: @unchecked Sendable {
         switch outcome {
         case .finished(let summary)?:
             let total = summary.archiveBytes
-            let size = Self.pieceSize(for: packer.progress().totals, floor: pieceFloor)
+            let size = Self.pieceSize(for: packer.progress().totals, floor: pieceFloor, s3: sender.parallel > 1)
             if descriptor.withLock({ $0 }) < 0 { fail("Couldn't open the packed file to send it.") }
             while offset < total && descriptor.withLock({ $0 }) >= 0 && state.withLock({ $0.failure == nil }) {
                 let length = min(size, total - offset)

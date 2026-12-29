@@ -447,8 +447,7 @@ enum ParallelGzip {
                     copiesBefore = stretch.copies
                 }
             }
-            if first.stream.pointee.avail_in == 0 {
-                if input.atEnd { return fail(ArchiveDecoder.endsEarly) }
+            if first.stream.pointee.avail_in == 0 && !input.atEnd {
                 guard input.advance() else { return fail(ArchiveDecoder.unreadable) }
                 for inflater in [first, second].compactMap({ $0 }) {
                     inflater.stream.pointee.next_in = input.buffer
@@ -508,8 +507,11 @@ enum ParallelGzip {
                 stretch.trailer = position()
                 return finish(at: position() * 8)
             case Z_OK:
-                break
+                if stream.pointee.avail_in == 0 && input.atEnd && made == 0 && room > 0 {
+                    return fail(ArchiveDecoder.endsEarly)
+                }
             case Z_BUF_ERROR:
+                if stream.pointee.avail_in == 0 && input.atEnd { return fail(ArchiveDecoder.endsEarly) }
                 // No room or nothing left to read: both are seen to above, so it's stuck.
                 if stream.pointee.avail_in > 0 && stream.pointee.avail_out > 0 { return fail(ArchiveDecoder.damaged(position())) }
             default:

@@ -86,31 +86,35 @@ final class SpeedTest: @unchecked Sendable {
         let names = (0..<Self.smallCount).map { "\(folder)/d\($0 % 20)/f\($0)" }
         for index in 0..<20 { mkdir("\(folder)/d\(index)", 0o755) }
         let payload = [UInt8](repeating: 0x61, count: Self.smallSize)
-        var started = Date()
-        let wroteAll = everyFile(names) { path in
+        var started = DispatchTime.now().uptimeNanoseconds
+        let writeErr = everyFile(names) { path in
             let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
-            guard fd >= 0 else { return false }
+            guard fd >= 0 else { return errno }
             defer { close(fd) }
-            return payload.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) } == payload.count
+            let wrote = payload.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            return wrote == payload.count ? 0 : (wrote < 0 ? errno : EIO)
         }
-        guard wroteAll else { return isStopped ? .stopped : .failed("Couldn't write the test files: \(Packer.message(errno)).") }
+        guard writeErr == 0 else {
+            return isStopped ? .stopped : .failed("Couldn't write the test files: \(Packer.message(writeErr)).")
+        }
         syncDrive(folder)
-        result.smallWrite = Double(Self.smallCount) / Date().timeIntervalSince(started)
+        result.smallWrite = Self.rate(Double(Self.smallCount), since: started)
         result.spacePerSmallFile = spaceTaken(names.first ?? folder)
 
         // Read back from the drive.
         step("Reading them back…", 0.3)
         for path in names { forget(path) }
-        started = Date()
-        let readAll = everyFile(names) { path in
+        started = DispatchTime.now().uptimeNanoseconds
+        let readErr = everyFile(names) { path in
             let fd = open(path, O_RDONLY | O_CLOEXEC)
-            guard fd >= 0 else { return false }
+            guard fd >= 0 else { return errno }
             defer { close(fd) }
             var buffer = [UInt8](repeating: 0, count: Self.smallSize)
-            return buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) } == Self.smallSize
+            let got = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            return got == Self.smallSize ? 0 : (got < 0 ? errno : EIO)
         }
-        guard readAll else { return isStopped ? .stopped : .failed("Couldn't read the test files back.") }
-        result.smallRead = Double(Self.smallCount) / Date().timeIntervalSince(started)
+        guard readErr == 0 else { return isStopped ? .stopped : .failed("Couldn't read the test files back.") }
+        result.smallRead = Self.rate(Double(Self.smallCount), since: started)
         if isStopped { return .stopped }
 
         // One big file, in 8 MB pieces, past the memory macOS keeps for files.
@@ -124,19 +128,20 @@ final class SpeedTest: @unchecked Sendable {
         defer { buffer.deallocate() }
         // Random bytes: a drive that compresses can't make a block of zeros look fast.
         arc4random_buf(buffer, chunk)
-        started = Date()
+        started = DispatchTime.now().uptimeNanoseconds
         var written: Int64 = 0
-        while written < bigLimit && Date().timeIntervalSince(started) < Self.bigSeconds && !isStopped {
+        while written < bigLimit && Self.elapsed(since: started) < Self.bigSeconds && !isStopped {
             guard write(fd, buffer, chunk) == chunk else {
+                let code = errno
                 close(fd)
-                return .failed("Couldn't write the big test file: \(Packer.message(errno)).")
+                return .failed("Couldn't write the big test file: \(Packer.message(code)).")
             }
             written += Int64(chunk)
             step("Writing a big file… \(Format.bytes(written))", 0.5 + 0.25 * Double(written) / Double(bigLimit))
         }
         _ = fcntl(fd, F_FULLFSYNC)
         close(fd)
-        result.bigWrite = Double(written) / Date().timeIntervalSince(started)
+        result.bigWrite = Self.rate(Double(written), since: started)
         result.bigBytes = written
         if isStopped { return .stopped }
 
@@ -145,34 +150,54 @@ final class SpeedTest: @unchecked Sendable {
         let input = open(big, O_RDONLY | O_CLOEXEC)
         guard input >= 0 else { return .failed("Couldn't read the big test file back.") }
         _ = fcntl(input, F_NOCACHE, 1)
-        started = Date()
+        started = DispatchTime.now().uptimeNanoseconds
         var got: Int64 = 0
         while true {
             let count = read(input, buffer, chunk)
-            if count <= 0 { break }
-            got += Int64(count)
+            if count > 0 { got += Int64(count); continue }
+            if count == 0 { break }
+            if errno == EINTR { continue }
+            let code = errno
+            close(input)
+            return .failed("Couldn't read the big test file back: \(Packer.message(code)).")
         }
         close(input)
-        result.bigRead = Double(got) / Date().timeIntervalSince(started)
+        result.bigRead = Self.rate(Double(got), since: started)
         step("Cleaning up…", 0.97)
         return .finished(result)
     }
 
-    /// Runs `body` for every path, `threads` at a time. False if any failed (or it was stopped).
-    private func everyFile(_ paths: [String], _ body: @escaping @Sendable (String) -> Bool) -> Bool {
+    private static func elapsed(since start: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+    }
+
+    private static func rate(_ amount: Double, since start: UInt64) -> Double {
+        let seconds = elapsed(since: start)
+        guard seconds > 0, amount.isFinite else { return 0 }
+        let value = amount / seconds
+        return value.isFinite ? min(value, Double(Int64.max / 2)) : 0
+    }
+
+    /// Runs `body` for every path, `threads` at a time. Returns 0 if all succeeded, else the first error code.
+    private func everyFile(_ paths: [String], _ body: @escaping @Sendable (String) -> Int32) -> Int32 {
         let next = Locked(0)
-        let failed = Locked(false)
+        let firstError = Locked<Int32>(0)
         DispatchQueue.concurrentPerform(iterations: Self.threads) { _ in
-            while !failed.withLock({ $0 }) && !isStopped {
+            while firstError.withLock({ $0 == 0 }) && !isStopped {
                 let index = next.withLock { value -> Int in
                     defer { value += 1 }
                     return value
                 }
                 guard index < paths.count else { return }
-                if !body(paths[index]) { failed.withLock { $0 = true } }
+                let code = body(paths[index])
+                if code != 0 {
+                    firstError.withLock { if $0 == 0 { $0 = code } }
+                }
             }
         }
-        return !failed.withLock { $0 } && !isStopped
+        let code = firstError.withLock { $0 }
+        if code != 0 { return code }
+        return isStopped ? EINTR : 0
     }
 
     private func syncDrive(_ path: String) {

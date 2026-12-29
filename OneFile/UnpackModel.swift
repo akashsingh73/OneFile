@@ -70,12 +70,13 @@ final class UnpackModel: ObservableObject {
     private var unpacker: Unpacker?
     private var timer: Timer?
     private var lookTimer: Timer?
+    private var openRequestID = UUID()
     private var activity: NSObjectProtocol?
     private var inputMeter = RateMeter()
 
     var isUnpacking: Bool {
         if case .unpacking = stage { return true }
-        return false
+        return extracting || checking
     }
 
     var isLooking: Bool {
@@ -124,6 +125,9 @@ final class UnpackModel: ObservableObject {
         guard url.isFileURL, FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder),
               !isFolder.boolValue else { return false }
         let file = url.standardizedFileURL
+        if let previous = archive, previous != file { Remote.unregister(previous) }
+        openRequestID = UUID()
+        openingRemote = false
         archive = file
         remoteLabel = nil
         remoteProblem = nil
@@ -137,6 +141,15 @@ final class UnpackModel: ObservableObject {
         openPassword = nil
         password = ""
         unlockProblem = nil
+        lookTimer?.invalidate()
+        lookTimer = nil
+        indexTimer?.invalidate()
+        indexTimer = nil
+        indexFormat = nil
+        checkResult = nil
+        extractResult = nil
+        browserSelection = []
+        browserQuery = ""
         locked = InputFile(paths: parts.map(\.path))?.isLocked ?? false
         if locked {
             inspector?.cancel()
@@ -157,6 +170,8 @@ final class UnpackModel: ObservableObject {
     /// It's read from there as it's needed; nothing is downloaded first.
     func openRemote(_ url: URL, label: String) {
         guard !isUnpacking else { return }
+        let requestID = UUID()
+        openRequestID = requestID
         openingRemote = true
         remoteProblem = nil
         DispatchQueue.global(qos: .userInitiated).async {
@@ -166,10 +181,16 @@ final class UnpackModel: ObservableObject {
             }
             onMain {
                 let model = UnpackModel.shared
+                guard model.openRequestID == requestID else {
+                    Remote.unregister(url)
+                    return
+                }
                 model.openingRemote = false
                 switch result {
                 case .success(let (size, parts, locked)): model.setRemote(url, label: label, size: size, parts: parts, locked: locked)
-                case .failure(let error): model.remoteProblem = error.message
+                case .failure(let error):
+                    Remote.unregister(url)
+                    model.remoteProblem = error.message
                 }
             }
         }
@@ -177,9 +198,18 @@ final class UnpackModel: ObservableObject {
 
     private func setRemote(_ url: URL, label: String, size: Int64, parts: Int, locked: Bool) {
         guard !isUnpacking else { return }
+        if let previous = archive, previous != url { Remote.unregister(previous) }
         inspector?.cancel()
         inspector = nil
         lookTimer?.invalidate()
+        lookTimer = nil
+        indexTimer?.invalidate()
+        indexTimer = nil
+        indexFormat = nil
+        checkResult = nil
+        extractResult = nil
+        browserSelection = []
+        browserQuery = ""
         look = .none
         archive = url
         remoteLabel = label

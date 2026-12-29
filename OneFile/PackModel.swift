@@ -466,7 +466,7 @@ final class PackModel: ObservableObject {
     func packToCloud(_ account: CloudAccount) {
         guard !isLocked else { return }
         cloud = account
-        if splitSize != nil { setSplit(nil) }
+        splitSize = nil
         stage = .ready
     }
 
@@ -618,6 +618,7 @@ final class PackModel: ObservableObject {
 
     /// Quitting: stops, and deletes the unfinished file right away.
     func stopForQuit() {
+        stopRequested = true
         upload?.cancel()
         guard let packer else { return }
         packer.cancel()
@@ -673,6 +674,7 @@ final class PackModel: ObservableObject {
         stage = .ready
         sentItem = nil
         sentLink = nil
+        sentPlace = nil
         linkProblem = nil
         confirmedDestination = nil
         if let source { destination = defaultDestination(for: source) }

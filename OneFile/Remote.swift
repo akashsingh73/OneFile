@@ -19,13 +19,39 @@ enum HTTP {
         let body: Data
     }
 
+    /// Prevents HTTPS downgrades and strips Authorization headers across host redirects.
+    private final class RedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let next = request.url, let scheme = next.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                completionHandler(nil)
+                return
+            }
+            let original = task.originalRequest?.url
+            if original?.scheme?.lowercased() == "https" && scheme == "http" {
+                completionHandler(nil)
+                return
+            }
+            var allowed = request
+            if let fromHost = original?.host?.lowercased(), let toHost = next.host?.lowercased(), fromHost != toHost {
+                allowed.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+            completionHandler(allowed)
+        }
+    }
+
+    private static let redirectGuard = RedirectGuard()
+
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 120
         configuration.httpMaximumConnectionsPerHost = 16
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        return URLSession(configuration: configuration)
+        return URLSession(configuration: configuration, delegate: redirectGuard, delegateQueue: nil)
     }()
 
     /// Statuses worth trying again: the server is busy, or briefly broken.
@@ -103,7 +129,20 @@ final class RemoteFile: @unchecked Sendable {
     private var used: [PieceID] = []
     private var lastRead: PieceID?
     /// Why the last read failed, if it did.
-    private(set) var failure: String?
+    private var failureMessage: String?
+    var failure: String? {
+        condition.lock()
+        defer { condition.unlock() }
+        return failureMessage
+    }
+
+    private static let fetchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "OneFile.remoteFetch"
+        queue.maxConcurrentOperationCount = 8
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
 
     init(_ objects: [RemoteObject]) {
         self.objects = objects
@@ -166,8 +205,7 @@ final class RemoteFile: @unchecked Sendable {
         }
         while pieces[id] == nil {
             if let reason = failed[id] {
-                failed[id] = nil
-                failure = reason
+                failureMessage = reason
                 return nil
             }
             // Fetched, then let go to make room before this read got to it: fetched again.
@@ -191,7 +229,7 @@ final class RemoteFile: @unchecked Sendable {
         let object = objects[id.object]
         let start = id.index * Self.piece
         let end = min(object.size, start + Self.piece) - 1
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        Self.fetchQueue.addOperation { [self] in
             var request = URLRequest(url: object.url)
             request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
             let result = HTTP.send(request, prepare: object.authorize)
@@ -226,6 +264,11 @@ enum Remote {
         components.host = id
         components.path = "/" + name
         return components.url ?? URL(fileURLWithPath: "/")
+    }
+
+    static func unregister(_ url: URL) {
+        guard url.scheme == "onefile-remote", let id = url.host else { return }
+        registered.withLock { _ = $0.removeValue(forKey: id) }
     }
 
     static func isRemote(_ url: URL) -> Bool {

@@ -567,20 +567,17 @@ enum ArchiveDecoder {
         while true {
             if stream.avail_in == 0 {
                 let want = Int(min(Int64(inputCapacity), file.size - offset))
-                if want == 0 {
-                    if inMember {
-                        pipeline.fail(endsEarly)
+                if want > 0 {
+                    guard file.read(want, at: offset, into: input) else {
+                        pipeline.fail(unreadable)
                         return
                     }
+                    stream.next_in = input
+                    stream.avail_in = uInt(want)
+                    offset += Int64(want)
+                } else if !inMember {
                     break
                 }
-                guard file.read(want, at: offset, into: input) else {
-                    pipeline.fail(unreadable)
-                    return
-                }
-                stream.next_in = input
-                stream.avail_in = uInt(want)
-                offset += Int64(want)
             }
             if !inMember {
                 // Between members: another one, or the end (zeros or anything else are ignored, as
@@ -588,7 +585,7 @@ enum ArchiveDecoder {
                 if stream.avail_in < 2 && offset < file.size {
                     // Too little left in the buffer to tell: move it to the front and read more.
                     let left = Int(stream.avail_in)
-                    if left > 0 { input.update(from: stream.next_in, count: left) }
+                    if left > 0 { memmove(input, stream.next_in, left) }
                     let want = Int(min(Int64(inputCapacity - left), file.size - offset))
                     guard file.read(want, at: offset, into: input + left) else {
                         pipeline.fail(unreadable)
@@ -602,15 +599,27 @@ enum ArchiveDecoder {
                 inflateReset(&stream)
                 inMember = true
             }
+            let room = chunk.capacity - chunk.count
             stream.next_out = chunk.base.assumingMemoryBound(to: Bytef.self) + chunk.count
-            stream.avail_out = uInt(chunk.capacity - chunk.count)
+            stream.avail_out = uInt(room)
             let result = inflate(&stream, Z_NO_FLUSH)
-            chunk.count = chunk.capacity - Int(stream.avail_out)
+            let made = room - Int(stream.avail_out)
+            chunk.count += made
             if chunk.count == chunk.capacity {
                 guard emit() else { return }
             }
             switch result {
-            case Z_OK, Z_BUF_ERROR:
+            case Z_OK:
+                if stream.avail_in == 0 && offset >= file.size && made == 0 && room > 0 {
+                    pipeline.fail(endsEarly)
+                    return
+                }
+                continue
+            case Z_BUF_ERROR:
+                if stream.avail_in == 0 && offset >= file.size {
+                    pipeline.fail(endsEarly)
+                    return
+                }
                 continue
             case Z_STREAM_END:
                 inMember = false
@@ -652,8 +661,21 @@ enum ArchiveDecoder {
         var streams: [XzStream] = []
         var end = file.size
         while end > 0 {
-            // Stream padding: zeros, four at a time.
-            while end >= 4, let word = file.bytes(4, at: end - 4), word == [0, 0, 0, 0] { end -= 4 }
+            // Stream padding: zeros, four at a time, scanned in backward chunks.
+            while end >= 4 {
+                let take = Int(min(end & ~3, 64 << 10))
+                let from = end - Int64(take)
+                guard let tail = file.bytes(take, at: from) else { return nil }
+                var zeros = 0
+                var index = tail.count - 4
+                while index >= 0,
+                      tail[index] == 0, tail[index + 1] == 0, tail[index + 2] == 0, tail[index + 3] == 0 {
+                    zeros += 4
+                    index -= 4
+                }
+                end -= Int64(zeros)
+                if zeros < take { break }
+            }
             guard end >= 24, let footer = file.bytes(12, at: end - 12), footer[10] == 0x59, footer[11] == 0x5A else {
                 return nil
             }
@@ -684,9 +706,13 @@ enum ArchiveDecoder {
                 // An unpadded size is at least a block header (8) and a byte; at most what's there.
                 guard let unpadded = number(), let uncompressed = number(), unpadded >= 9, unpadded < indexStart,
                       uncompressed >= 0, uncompressed < 1 << 50 else { return nil }
+                let padded = (unpadded + 3) & ~3
+                let (nextBlocks, blocksOverflow) = blocks.addingReportingOverflow(padded)
+                let (nextHolds, holdsOverflow) = holds.addingReportingOverflow(uncompressed)
+                guard !blocksOverflow, !holdsOverflow, nextBlocks <= indexStart - 12 else { return nil }
                 sizes.append((unpadded, uncompressed))
-                blocks += (unpadded + 3) & ~3
-                holds += uncompressed
+                blocks = nextBlocks
+                holds = nextHolds
             }
             let start = indexStart - blocks - 12
             guard start >= 0, let magic = file.bytes(6, at: start), magic == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] else {
@@ -773,7 +799,10 @@ enum ArchiveDecoder {
         return .success(chunk)
     }
 
-    static func decodeXz(_ file: InputFile, _ stream: XzStream) -> Result<Chunk, DecodeError> {
+    static func decodeXz(_ file: InputFile, _ stream: XzStream, limit: Int = largestPiece) -> Result<Chunk, DecodeError> {
+        guard stream.size > 0, stream.size <= Int64(limit), stream.holds >= 0, stream.holds <= Int64(limit) else {
+            return .failure(DecodeError(message: damaged(stream.offset)))
+        }
         let size = Int(stream.size)
         let input = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
         defer { input.deallocate() }
@@ -838,7 +867,7 @@ enum ArchiveDecoder {
 
         func refill(keeping left: Int) -> Bool {
             if left > 0 && stream.src_ptr != UnsafePointer(input) {
-                input.update(from: stream.src_ptr, count: left)
+                memmove(input, stream.src_ptr, left)
             }
             let want = Int(min(Int64(inputCapacity - left), file.size - offset))
             guard want > 0 else { return true }
@@ -893,7 +922,7 @@ enum ArchiveDecoder {
             }
             switch status {
             case COMPRESSION_STATUS_OK:
-                if atEnd && stream.src_size == 0 && before == (stream.src_size, stream.dst_size) {
+                if atEnd && before == (stream.src_size, stream.dst_size) {
                     pipeline.fail(endsEarly)
                     return
                 }
@@ -920,13 +949,17 @@ extension ArchiveDecoder {
     /// Decompresses one block (a gzip member, a zstd frame, an xz stream, or plain bytes) known to
     /// hold `holds` bytes of the tar stream.
     static func decodeBlock(_ block: UnsafeRawBufferPointer, holds: Int, method: PackMethod) -> Chunk? {
-        let chunk = Chunk(capacity: holds)
-        guard let base = block.baseAddress else { return holds == 0 ? chunk : nil }
+        guard holds >= 0, holds <= largestPiece else { return nil }
+        guard let base = block.baseAddress else { return holds == 0 ? Chunk(capacity: 0) : nil }
         switch method {
         case .plain:
             guard block.count == holds else { return nil }
+            let chunk = Chunk(capacity: holds)
             chunk.base.copyMemory(from: base, byteCount: holds)
+            chunk.count = holds
+            return chunk
         case .gzip:
+            let chunk = Chunk(capacity: holds)
             var stream = z_stream()
             guard inflateInit2_(&stream, 15 + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
             defer { inflateEnd(&stream) }
@@ -935,12 +968,12 @@ extension ArchiveDecoder {
             stream.next_out = chunk.base.assumingMemoryBound(to: Bytef.self)
             stream.avail_out = uInt(chunk.capacity)
             guard inflate(&stream, Z_FINISH) == Z_STREAM_END, Int(stream.total_out) == holds else { return nil }
+            chunk.count = holds
+            return chunk
         case .zstd:
             return Zstd.decompress(block, holds: holds)
         case .xz:
             return xzWhole(block, holds: holds)
         }
-        chunk.count = holds
-        return chunk
     }
 }

@@ -21,6 +21,8 @@ enum Wire {
     static let service = "_onefile._tcp"
     static let version = 1
     static let largestFrame = 64 << 20
+    /// Handshake and control frames are tiny JSON objects.
+    static let largestControlFrame = 64 << 10
 
     enum Kind: UInt8, Sendable {
         case hello = 0x01, welcome = 0x02, reveal = 0x03
@@ -239,7 +241,7 @@ extension Handshake {
         let hello = Wire.encode(Wire.Hello(version: Wire.version, name: me.name, kind: me.kind,
                                            commitment: Data(SHA256.hash(data: mine))))
         guard link.send(Wire.frame(.hello, hello)) else { return .failure(.failed(link.failure ?? lost)) }
-        guard let (kind, welcomeBytes) = link.readFrame(), kind == .welcome,
+        guard let (kind, welcomeBytes) = link.readFrame(maxLength: Wire.largestControlFrame, timeout: 10), kind == .welcome,
               let welcome = Wire.decode(Wire.Welcome.self, welcomeBytes) else {
             return .failure(.failed(link.failure ?? lost))
         }
@@ -257,7 +259,7 @@ extension Handshake {
     }
 
     static func asReceiver(_ link: Link, me: ThisMac.Identity) -> Result<Handshake, HandshakeError> {
-        guard let (kind, helloBytes) = link.readFrame(), kind == .hello,
+        guard let (kind, helloBytes) = link.readFrame(maxLength: Wire.largestControlFrame, timeout: 10), kind == .hello,
               let hello = Wire.decode(Wire.Hello.self, helloBytes) else {
             return .failure(.failed(link.failure ?? lost))
         }
@@ -269,7 +271,7 @@ extension Handshake {
                                                key: key.publicKey.rawRepresentation,
                                                methods: unpacks.map(\.rawValue)))
         guard link.send(Wire.frame(.welcome, welcome)) else { return .failure(.failed(link.failure ?? lost)) }
-        guard let (next, revealBytes) = link.readFrame(), next == .reveal,
+        guard let (next, revealBytes) = link.readFrame(maxLength: Wire.largestControlFrame, timeout: 10), next == .reveal,
               let reveal = Wire.decode(Wire.Reveal.self, revealBytes) else {
             return .failure(.failed(link.failure ?? lost))
         }
@@ -394,8 +396,8 @@ final class Link: @unchecked Sendable {
         for _ in 0..<taken { sendSlots.signal() }
     }
 
-    /// Exactly `count` bytes, or nil if the connection ended first.
-    func receive(_ count: Int) -> Data? {
+    /// Exactly `count` bytes, or nil if the connection ended or timed out first.
+    func receive(_ count: Int, timeout: Double? = nil) -> Data? {
         guard count > 0 else { return Data() }
         let done = DispatchSemaphore(value: 0)
         let box = Locked<Data?>(nil)
@@ -409,21 +411,29 @@ final class Link: @unchecked Sendable {
             }
             done.signal()
         }
-        done.wait()
+        if let timeout {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                fail("The other Mac stopped answering.")
+                connection.cancel()
+                return nil
+            }
+        } else {
+            done.wait()
+        }
         return box.withLock { $0 }
     }
 
     /// The next frame, or nil when the connection ends.
-    func readFrame() -> (Wire.Kind, Data)? {
-        guard let head = receive(5) else { return nil }
+    func readFrame(maxLength: Int = Wire.largestFrame, timeout: Double? = nil) -> (Wire.Kind, Data)? {
+        guard let head = receive(5, timeout: timeout) else { return nil }
         let bytes = [UInt8](head)
         let length = Int(bytes[1]) << 24 | Int(bytes[2]) << 16 | Int(bytes[3]) << 8 | Int(bytes[4])
-        guard let kind = Wire.Kind(rawValue: bytes[0]), length <= Wire.largestFrame else {
+        guard let kind = Wire.Kind(rawValue: bytes[0]), length >= 0, length <= maxLength else {
             fail("The other Mac sent something OneFile doesn't understand.")
             connection.cancel()
             return nil
         }
-        guard let body = receive(length) else { return nil }
+        guard let body = receive(length, timeout: timeout) else { return nil }
         return (kind, body)
     }
 
@@ -507,6 +517,7 @@ final class SendSession: PackStream, @unchecked Sendable {
         var remoteCancel: String?
         var remote = Remote()
         var sentTotals = false
+        var sentBlocks = 0
         var lost = false
     }
 
@@ -583,9 +594,11 @@ final class SendSession: PackStream, @unchecked Sendable {
         }
         let sealer = handshake.sealer
         state.withLock { $0.sealer = sealer }
-        // An older OneFile on the other Mac can't unpack zstd: it goes as Balanced.
+        // An older OneFile on the other Mac can't unpack zstd: fall back to a method it supports.
         var options = self.options
-        if !handshake.peerMethods.contains(options.method) { options.method = .gzip }
+        if !handshake.peerMethods.contains(options.method) {
+            options.method = handshake.peerMethods.contains(.gzip) ? .gzip : (handshake.peerMethods.first ?? .plain)
+        }
         onEvent(.code(handshake.code, peer: handshake.peerName, method: options.method))
 
         // Listen for the answer, the other Mac's progress, and its result.
@@ -647,8 +660,9 @@ final class SendSession: PackStream, @unchecked Sendable {
             link.drain(timeout: 2)
             return .failed(message)
         case .finished(let summary):
+            let sentBlocks = state.withLock { $0.sentBlocks }
             let end = Wire.End(files: summary.files, folders: summary.folders, bytes: summary.bytes,
-                               tarBytes: summary.tarBytes, blocks: 0)
+                               tarBytes: summary.tarBytes, blocks: sentBlocks)
             guard link.sendControl(.end, end, sealer) else { return .failed(link.failure ?? "The connection was lost.") }
             // Wait for the other Mac to finish unpacking.
             resulted.wait()
@@ -685,7 +699,11 @@ final class SendSession: PackStream, @unchecked Sendable {
             }
             switch kind {
             case .answer:
-                state.withLock { $0.answer = Wire.decode(Wire.Answer.self, plain) }
+                guard let answer = Wire.decode(Wire.Answer.self, plain) else {
+                    link.fail("The other Mac sent something OneFile doesn't understand.")
+                    break
+                }
+                state.withLock { $0.answer = answer }
                 changed.signal()
             case .status:
                 if let status = Wire.decode(Wire.Status.self, plain) {
@@ -729,7 +747,9 @@ final class SendSession: PackStream, @unchecked Sendable {
 
     func send(_ frame: Data) -> Bool {
         guard let link = state.withLock({ $0.link }) else { return false }
-        return link.send(frame)
+        guard link.send(frame) else { return false }
+        state.withLock { $0.sentBlocks += 1 }
+        return true
     }
 
     var failureMessage: String? {
@@ -840,7 +860,8 @@ final class ReceiveSession: @unchecked Sendable {
             $0.sealer = sealer
             $0.peer = handshake.peerName
         }
-        guard let (kind, body) = link.readFrame(), kind == .offer, let plain = sealer.openControl(kind, body),
+        guard let (kind, body) = link.readFrame(maxLength: Wire.largestControlFrame, timeout: 15), kind == .offer,
+              let plain = sealer.openControl(kind, body),
               let offer = Wire.decode(Wire.Offer.self, plain) else {
             return .dismissed(link.failure)
         }
@@ -932,12 +953,21 @@ final class ReceiveSession: @unchecked Sendable {
         var arrived: Int64 = 0
         while let (kind, body) = link.readFrame() {
             if kind == .data {
-                guard let pipeline = state.withLock({ $0.pipeline }), let holds = Sealer.holds(body) else { break }
+                guard let pipeline = state.withLock({ $0.pipeline }),
+                      let holds = Sealer.holds(body),
+                      holds >= 0, holds <= ArchiveDecoder.largestPiece else {
+                    link.fail("The other Mac sent a piece OneFile can't accept.")
+                    break
+                }
+                let (nextArrived, overflow) = arrived.addingReportingOverflow(Int64(holds))
+                guard !overflow else {
+                    link.fail("The other Mac sent more data than expected.")
+                    break
+                }
                 let method = state.withLock { $0.method }
                 let number = index
                 index += 1
-                arrived += Int64(holds)
-                let reached = arrived
+                arrived = nextArrived
                 let accepted = pipeline.submit {
                     guard let plain = sealer.openData(body, index: number) else {
                         return .failure(DecodeError(message: "A piece of the stream didn't decrypt: the connection may have been tampered with."))
@@ -945,11 +975,15 @@ final class ReceiveSession: @unchecked Sendable {
                     guard let chunk = plain.withUnsafeBytes({ ArchiveDecoder.decodeBlock($0, holds: holds, method: method) }) else {
                         return .failure(DecodeError(message: "A piece of the stream didn't decompress."))
                     }
-                    chunk.inputEnd = reached
+                    chunk.inputEnd = nextArrived
                     return .success(chunk)
                 }
                 if !accepted { break }
                 continue
+            }
+            guard body.count <= Wire.largestControlFrame + 16 else {
+                link.fail("The other Mac sent something OneFile doesn't understand.")
+                break
             }
             guard let plain = sealer.openControl(kind, body) else {
                 link.fail("A message from the other Mac didn't decrypt: the connection may have been tampered with.")
@@ -961,11 +995,28 @@ final class ReceiveSession: @unchecked Sendable {
                     state.withLock { $0.unpacker }?.setTotal(totals.tarBytes)
                 }
             case .end:
-                let pipeline = state.withLock { s -> OrderedPipeline? in
-                    s.ended = true
-                    return s.pipeline
+                guard let end = Wire.decode(Wire.End.self, plain) else {
+                    link.fail("The other Mac sent something OneFile doesn't understand.")
+                    break
                 }
-                pipeline?.finish()
+                let pipeline = state.withLock { $0.pipeline }
+                guard let pipeline else {
+                    // Sender ended before the receiver even accepted.
+                    state.withLock { $0.remoteCancel = "The other Mac ended before anything was accepted." }
+                    decided.signal()
+                    return
+                }
+                guard index == end.blocks, arrived == end.tarBytes else {
+                    link.fail("Part of the transfer didn't arrive (got \(index) of \(end.blocks) pieces). What arrived has been deleted.")
+                    state.withLock {
+                        $0.remoteCancel = "Part of the transfer didn't arrive."
+                        $0.unpacker?.cancel()
+                    }
+                    pipeline.stop()
+                    return
+                }
+                state.withLock { $0.ended = true }
+                pipeline.finish()
             case .cancel:
                 let reason = Wire.decode(Wire.Cancel.self, plain)?.reason ?? "The other Mac stopped."
                 let (unpacker, pipeline) = state.withLock { s -> (Unpacker?, OrderedPipeline?) in

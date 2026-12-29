@@ -448,8 +448,13 @@ final class CopyModel: ObservableObject {
             return RoomWarning(text: "“\(drive.name)” is FAT32, which can't hold files of 4 GB or more, and some here are bigger.",
                                stops: false)
         }
-        // Updating, only what's changed is copied: the space needed isn't known.
-        if case .folder = existing, !makeNewCopy { return nil }
+        // Updating or resuming, only what's missing or changed is copied: the full space needed isn't known.
+        switch existing {
+        case .folder where !makeNewCopy, .stopped where !makeNewCopy:
+            return nil
+        default:
+            break
+        }
         if space > free {
             return RoomWarning(text: "Needs about \(Format.bytes(space)) on “\(drive.name)”, and \(Format.bytes(free)) is free.",
                                stops: true)

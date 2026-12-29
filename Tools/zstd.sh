@@ -19,6 +19,9 @@ zstd_library() {
   local pids=()
   # Without the decoders for zstd's pre-1.0 formats (not included), and with xxHash's names
   # prefixed, as zstd's own build does.
+  local was_nullglob
+  was_nullglob="$(shopt -p nullglob || true)"
+  shopt -s nullglob
   for source in Vendor/zstd/lib/common/*.c Vendor/zstd/lib/compress/*.c Vendor/zstd/lib/decompress/*.c \
                 Vendor/zstd/lib/decompress/*.S; do
     object="$dir/$(basename "$(dirname "$source")")-$(basename "${source%.*}").o"
@@ -27,6 +30,7 @@ zstd_library() {
       -o "$object" "$source" 2>>"$dir/compile.log" &
     pids+=($!)
   done
+  eval "$was_nullglob"
   for pid in "${pids[@]}"; do
     wait "$pid" || failed=1
   done

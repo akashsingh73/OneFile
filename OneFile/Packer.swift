@@ -876,8 +876,11 @@ final class Packer: @unchecked Sendable {
                 let at = base.pointer + layout[index]
                 let headerLength = Tar.write(item.header, extended: records[index], to: at)
                 if item.header.type == .file {
-                    results.pointer[index] = Packer.read(item.diskPath, size: item.header.size, into: at + headerLength)
-                    if indexing {
+                    let result = Packer.read(item.diskPath, size: item.header.size, into: at + headerLength)
+                    results.pointer[index] = result
+                    if indexing, case .failed = result {
+                        // Don't hash uninitialized memory for failed reads.
+                    } else if indexing {
                         let digest = SHA256.hash(data: UnsafeRawBufferPointer(start: at + headerLength, count: Int(item.header.size)))
                         digest.withUnsafeBytes { (digests.pointer + index * 32).update(from: $0.bindMemory(to: UInt8.self).baseAddress!, count: 32) }
                     }
@@ -985,21 +988,28 @@ final class Packer: @unchecked Sendable {
         return done == wanted ? .ok : .changed
     }
 
-    /// Has the writer copy a big file into the tar file a piece at a time.
+    /// Has the writer copy a big file into the tar file a piece at a time. Opens inside the
+    /// writer queue so many big files can't exhaust open file descriptors.
     private func stream(_ item: PackItem, failedFiles: inout Set<String>) {
-        let file = open(item.diskPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard file >= 0 else {
-            failedFiles.insert(item.header.path)
-            problem(item.diskPath, "Couldn't read this file: \(Self.message(errno)).")
-            return
-        }
         let header = item.header
         let records = Tar.extendedRecords(for: header)
         let buffer = SharedPointer(streamBuffer)
         let diskPath = item.diskPath
+        let opened = DispatchSemaphore(value: 0)
+        let openFailed = Locked<Int32?>(nil)
         writer.async { [self] in
+            guard !isStopped else {
+                opened.signal()
+                return
+            }
+            let file = open(diskPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard file >= 0 else {
+                openFailed.withLock { $0 = errno }
+                opened.signal()
+                return
+            }
+            opened.signal()
             defer { close(file) }
-            guard !isStopped else { return }
             let headerLength = Tar.write(header, extended: records, to: buffer.pointer)
             let headerAt = state.withLock { $0.progress.written }
             guard write(buffer.pointer, headerLength) else { return }
@@ -1049,6 +1059,11 @@ final class Packer: @unchecked Sendable {
             if readError != 0 {
                 problem(diskPath, "Couldn't read all of this file (\(Self.message(readError))); zeros fill in for the rest.")
             }
+        }
+        opened.wait()
+        if let code = openFailed.withLock({ $0 }) {
+            failedFiles.insert(item.header.path)
+            problem(item.diskPath, "Couldn't read this file: \(Self.message(code)).")
         }
     }
 
@@ -1289,7 +1304,8 @@ final class Packer: @unchecked Sendable {
         }
         var info = statfs()
         guard statfs(path, &info) == 0 else { return nil }
-        return Int64(info.f_bavail) * Int64(info.f_bsize)
+        let (bytes, overflow) = info.f_bavail.multipliedReportingOverflow(by: UInt64(info.f_bsize))
+        return overflow ? nil : Int64(exactly: bytes)
     }
 
     static func volumeName(_ path: String) -> String {

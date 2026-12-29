@@ -279,7 +279,9 @@ struct FileCard: View {
                             .offset(x: 6, y: 4)
                     }
                 }
-                .onDrag { NSItemProvider(contentsOf: file) ?? NSItemProvider() }
+                .onDrag {
+                    model.summary != nil ? (NSItemProvider(contentsOf: file) ?? NSItemProvider()) : NSItemProvider()
+                }
                 .help(model.summary != nil ? "Drag it anywhere: a drive, AirDrop, a message" : "")
                 Text(file.lastPathComponent)
                     .font(.system(size: 15, weight: .semibold))
@@ -477,11 +479,16 @@ struct PackFinished: View {
     /// How to open it without OneFile.
     static func command(_ summary: Packer.Summary) -> String {
         let name = SplitParts.wholeName(summary.output?.lastPathComponent ?? "")
-        let source = summary.parts.count > 1 ? "cat \"\(name)\".*" : nil
+        let quoted = shellQuote(name)
+        let source = summary.parts.count > 1 ? "cat \(quoted).*" : nil
         if name.lowercased().hasSuffix(".age") {
-            return (source.map { $0 + " | age -d" } ?? "age -d \"\(name)\"") + " | tar -xf -"
+            return (source.map { $0 + " | age -d" } ?? "age -d \(quoted)") + " | tar -xf -"
         }
-        return source.map { $0 + " | tar -xf -" } ?? "tar -xf \"\(name)\""
+        return source.map { $0 + " | tar -xf -" } ?? "tar -xf \(quoted)"
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private var stats: String {

@@ -57,22 +57,25 @@ final class Deleter: @unchecked Sendable {
 
     /// Why OneFile won't delete `folder`, if it won't.
     static func refusal(_ folder: URL) -> String? {
-        let path = Copier.realPath(folder.path)
+        refusal(path: Copier.realPath(folder.path), name: folder.lastPathComponent)
+    }
+
+    private static func refusal(path: String, name: String) -> String? {
         let home = Copier.realPath(NSHomeDirectory())
         var protected: Set<String> = ["/", "/System", "/Library", "/Applications", "/Users", "/Volumes", "/private",
                                       "/usr", "/bin", "/sbin", "/etc", "/var", "/opt", "/cores", home]
-        for name in ["Library", "Documents", "Desktop", "Downloads", "Movies", "Music", "Pictures", "Applications"] {
-            protected.insert(home + "/" + name)
+        for folderName in ["Library", "Documents", "Desktop", "Downloads", "Movies", "Music", "Pictures", "Applications"] {
+            protected.insert(home + "/" + folderName)
         }
         if protected.contains(path) || home.hasPrefix(path + "/") {
-            return "OneFile won't delete “\(folder.lastPathComponent)”: it holds the system or your home folder."
+            return "OneFile won't delete “\(name)”: it holds the system or your home folder."
         }
         if let drive = Drive.of(path), Copier.realPath(drive.mountPath) == path {
             return "That's a whole drive. To clear one, erase it in Disk Utility."
         }
         var info = stat()
-        guard lstat(path, &info) == 0 else { return "“\(folder.lastPathComponent)” isn't there any more." }
-        guard info.st_mode & S_IFMT == S_IFDIR else { return "“\(folder.lastPathComponent)” isn't a folder." }
+        guard lstat(path, &info) == 0 else { return "“\(name)” isn't there any more." }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return "“\(name)” isn't a folder." }
         return nil
     }
 
@@ -96,7 +99,7 @@ final class Deleter: @unchecked Sendable {
     /// (deleting a file deletes its "._" file too).
     private static func listing(_ path: String, pairs: Bool) -> [FolderEntry] {
         var entries: [FolderEntry] = []
-        FolderReader.read(path) { batch in
+        FolderReader.read(path, noFollow: true) { batch in
             entries.append(contentsOf: batch)
             return true
         }
@@ -121,9 +124,9 @@ final class Deleter: @unchecked Sendable {
     // MARK: Deleting
 
     private func run() -> Outcome {
-        if let refusal = Self.refusal(folder) { return .failed(refusal) }
-        let started = Date()
         let root = Copier.realPath(folder.path)
+        if let refusal = Self.refusal(path: root, name: folder.lastPathComponent) { return .failed(refusal) }
+        let started = Date()
         let group = DispatchGroup()
         for _ in 0..<Self.workers {
             group.enter()
@@ -170,9 +173,22 @@ final class Deleter: @unchecked Sendable {
             if rmdir(path) == 0 {
                 state.withLock { $0.progress.deleted += 1 }
             } else if errno == EACCES || errno == EPERM {
-                let parent = (path as NSString).deletingLastPathComponent
-                chmod(parent, 0o755)
-                chflags(path, 0)
+                // Only unlock inside the tree being deleted; never modify the parent of `root`.
+                if path != root {
+                    let parent = (path as NSString).deletingLastPathComponent
+                    if parent == root || parent.hasPrefix(root + "/") {
+                        let parentFD = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                        if parentFD >= 0 {
+                            Self.makeOwnerWritable(fd: parentFD)
+                            close(parentFD)
+                        }
+                    }
+                }
+                let dirFD = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                if dirFD >= 0 {
+                    Self.clearUserImmutable(fd: dirFD)
+                    close(dirFD)
+                }
                 if rmdir(path) == 0 { state.withLock { $0.progress.deleted += 1 } }
                 else { problem(path, "Couldn't delete this folder: \(Packer.message(errno)).") }
             } else if errno != ENOENT {
@@ -208,9 +224,14 @@ final class Deleter: @unchecked Sendable {
                 let size = fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? Int64(info.st_size) : 0
                 var result = unlinkat(fd, name, 0)
                 if result != 0 && (errno == EPERM || errno == EACCES) {
-                    // Locked (Finder's Locked), or a folder without write permission: unlock and retry.
-                    lchflags(path + "/" + name, 0)
-                    fchmod(fd, 0o755)
+                    // Locked (Finder's Locked), or a folder without write permission: clear only
+                    // UF_IMMUTABLE and add owner write/search bits, strictly via open FDs.
+                    let entryFD = name.withCString { openat(fd, $0, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+                    if entryFD >= 0 {
+                        Self.clearUserImmutable(fd: entryFD)
+                        close(entryFD)
+                    }
+                    Self.makeOwnerWritable(fd: fd)
                     result = unlinkat(fd, name, 0)
                 }
                 if result == 0 {
@@ -227,6 +248,19 @@ final class Deleter: @unchecked Sendable {
                 s.progress.current = path
             }
         }
+    }
+
+    private static func makeOwnerWritable(fd: Int32) {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return }
+        let mode = info.st_mode & 0o7777
+        if mode & 0o300 != 0o300 { _ = fchmod(fd, mode | 0o300) }
+    }
+
+    private static func clearUserImmutable(fd: Int32) {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_flags & UInt32(UF_IMMUTABLE) != 0 else { return }
+        _ = fchflags(fd, info.st_flags & ~UInt32(UF_IMMUTABLE))
     }
 
     private func problem(_ path: String, _ message: String) {

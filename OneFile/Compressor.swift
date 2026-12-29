@@ -67,6 +67,7 @@ final class BlockCompressor: @unchecked Sendable {
     func append(_ bytes: UnsafePointer<UInt8>, _ count: Int) -> Bool {
         var offset = 0
         while offset < count {
+            guard failureMessage == nil else { return false }
             let take = min(count - offset, blockSize - filled)
             (block + filled).update(from: bytes + offset, count: take)
             filled += take
@@ -123,6 +124,8 @@ final class BlockCompressor: @unchecked Sendable {
         guard let compressed else {
             failure = "Couldn't compress the file."
             slots.signal()
+            for _ in finished { slots.signal() }
+            finished.removeAll()
             return
         }
         finished[index] = (compressed, input)

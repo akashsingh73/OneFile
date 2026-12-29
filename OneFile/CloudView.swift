@@ -68,7 +68,7 @@ final class CloudModel: ObservableObject {
     /// Whether the sheet shows in `place`, for a binding.
     func isAdding(_ place: Place) -> Binding<Bool> {
         Binding(get: { CloudModel.shared.adding == place },
-                set: { if !$0 && CloudModel.shared.adding == place { CloudModel.shared.adding = nil } })
+                set: { if !$0 && CloudModel.shared.adding == place && !CloudModel.shared.trying { CloudModel.shared.adding = nil } })
     }
 
     private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -141,6 +141,8 @@ final class CloudModel: ObservableObject {
         switch result {
         case .success:
             CloudStore.change { $0.append(account) }
+            draftSecret = ""
+            draftClientSecret = ""
             reload()
             let place = adding
             adding = nil
@@ -187,18 +189,19 @@ final class CloudModel: ObservableObject {
 
     func load() {
         guard let account = browsingAccount else { return }
+        let requestID = UUID()
         loading = true
         browseProblem = nil
         items = []
         selection = nil
         place = nil
-        loadedFor = account.id
+        loadedFor = requestID
         DispatchQueue.global(qos: .userInitiated).async {
             let connected = Cloud.connect(account)
             let listed = connected.flatMap { Cloud.archives(in: $0) }
             onMain {
                 let model = CloudModel.shared
-                guard model.loadedFor == account.id else { return }
+                guard model.loadedFor == requestID else { return }
                 model.loading = false
                 switch listed {
                 case .success(let items):
@@ -215,7 +218,7 @@ final class CloudModel: ObservableObject {
 
     func openSelected() {
         guard let item = selectedItem, let place, let account = browsingAccount else { return }
-        let url = Cloud.open(item, in: place, among: items)
+        let url = Cloud.open(item, in: place, among: nil)
         browsing = false
         UnpackModel.shared.openRemote(url, label: "in “\(account.name)”")
     }
@@ -267,9 +270,11 @@ final class CloudModel: ObservableObject {
 
     func openLink() {
         let text = linkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return }
         openingLink = false
-        UnpackModel.shared.openRemote(url, label: "at " + (url.host ?? "a link"))
+        UnpackModel.shared.openRemote(url, label: "at " + host)
     }
 }
 
@@ -492,7 +497,13 @@ struct OpenLinkSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Open") { model.openLink() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!(model.linkDraft.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("http")))
+                    .disabled({
+                        let text = model.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let url = URL(string: text),
+                              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                              let host = url.host, !host.isEmpty else { return true }
+                        return false
+                    }())
             }
         }
         .padding(20)

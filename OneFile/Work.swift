@@ -18,20 +18,25 @@ enum Work {
 
     /// A job started or ended: the disk priority follows (it's the whole app's).
     static func jobStarted() {
-        running.withLock { $0 += 1 }
-        applyDiskPriority()
+        running.withLock { count in
+            count += 1
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, count > 0 && gentle ? IOPOL_THROTTLE : IOPOL_DEFAULT)
+        }
     }
 
     static func jobEnded() {
-        running.withLock { $0 = max(0, $0 - 1) }
-        applyDiskPriority()
+        running.withLock { count in
+            count = max(0, count - 1)
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, count > 0 && gentle ? IOPOL_THROTTLE : IOPOL_DEFAULT)
+        }
     }
 
     /// While a job runs gently, OneFile's reads and writes wait for everyone else's, the way Time
     /// Machine's do. (Also called when the setting changes.)
     static func applyDiskPriority() {
-        let busy = running.withLock { $0 > 0 }
-        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, busy && gentle ? IOPOL_THROTTLE : IOPOL_DEFAULT)
+        running.withLock { count in
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, count > 0 && gentle ? IOPOL_THROTTLE : IOPOL_DEFAULT)
+        }
     }
 }
 

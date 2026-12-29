@@ -68,14 +68,15 @@ struct Drive: Sendable, Equatable, Identifiable {
             name = (try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? "Macintosh HD"
         }
         name = shownNames[name] ?? name
-        let capacity = Int64(info.f_blocks) * Int64(info.f_bsize)
+        let (rawCapacity, capacityOverflow) = info.f_blocks.multipliedReportingOverflow(by: UInt64(info.f_bsize))
+        let capacity = capacityOverflow ? nil : Int64(exactly: rawCapacity).flatMap { $0 > 0 ? $0 : nil }
         return Drive(mountPath: mount, name: name, fsType: fsType, medium: medium, connection: connection,
                      product: product, isInternal: isInternal, device: device,
                      blockSize: Int64(max(info.f_bsize, 512)),
                      nativeAttributes: caps?.nativeAttributes ?? (fsType == "apfs" || fsType == "hfs"),
                      caseSensitive: caps?.caseSensitive ?? (pathconf(mount, _PC_CASE_SENSITIVE) == 1),
                      clones: caps?.clones ?? false, hardLinks: caps?.hardLinks ?? true,
-                     symbolicLinks: caps?.symbolicLinks ?? true, capacity: capacity > 0 ? capacity : nil)
+                     symbolicLinks: caps?.symbolicLinks ?? true, capacity: capacity)
     }
 
     /// Whether the drive that `path` is on keeps extended attributes itself (APFS, Mac OS

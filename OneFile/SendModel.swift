@@ -165,6 +165,7 @@ final class SendModel: ObservableObject {
             otherAccepted = true
         case .accepted:
             if case .waiting(let peer, let code) = stage { stage = .sending(peer, code: code) }
+            timer?.invalidate()
             let timer = Timer(timeInterval: 0.15, repeats: true) { _ in
                 MainActor.assumeIsolated { SendModel.shared.tick() }
             }

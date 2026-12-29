@@ -50,9 +50,12 @@ final class SettingsModel: ObservableObject {
     func installCommand() {
         guard let commandPath else { return }
         let fm = FileManager.default
-        if fm.fileExists(atPath: Self.commandLink), (try? fm.destinationOfSymbolicLink(atPath: Self.commandLink)) == nil {
-            commandMessage = "There's another onefile in /usr/local/bin already: OneFile leaves it be."
-            return
+        if fm.fileExists(atPath: Self.commandLink) {
+            let existing = try? fm.destinationOfSymbolicLink(atPath: Self.commandLink)
+            if existing != commandPath && existing?.hasSuffix("/OneFile.app/Contents/Helpers/onefile") != true {
+                commandMessage = "There's another onefile in /usr/local/bin already: OneFile leaves it be."
+                return
+            }
         }
         func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let shell = "mkdir -p /usr/local/bin && ln -sfh \(quoted(commandPath)) \(quoted(Self.commandLink))"

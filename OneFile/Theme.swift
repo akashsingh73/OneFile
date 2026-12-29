@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 /// OneFile's look: the icon's teal-to-blue, rounded cards, and a few controls drawn to match.
-/// (No `@State` anywhere: it's a macro, and the Command Line Tools don't ship the plugin it needs.)
+/// (No `@Observable` anywhere: it's a macro, and the Command Line Tools don't ship the plugin it needs.)
 enum Brand {
     static let teal = Color(.sRGB, red: 0.17, green: 0.70, blue: 0.88, opacity: 1)
     static let blue = Color(.sRGB, red: 0.10, green: 0.30, blue: 0.72, opacity: 1)

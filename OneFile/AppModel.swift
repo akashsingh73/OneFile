@@ -159,6 +159,9 @@ final class AppModel: ObservableObject {
         NSApp.activate()
         switch (parts.host ?? "").lowercased() {
         case "pack":
+            if PackModel.shared.isLocked {
+                return linkProblem("OneFile is busy right now. Wait for the current job to finish or stop it first.", nil)
+            }
             guard let folder = path("folder"), PackModel.shared.setSource(folder) else {
                 return linkProblem("There's no folder to pack at the path the link gives.", query["folder"])
             }
@@ -177,6 +180,9 @@ final class AppModel: ObservableObject {
                 PackModel.shared.pack()
             }
         case "unpack":
+            if UnpackModel.shared.isUnpacking {
+                return linkProblem("OneFile is busy right now. Wait for the current job to finish or stop it first.", nil)
+            }
             guard let file = path("file"), UnpackModel.shared.setArchive(file) else {
                 return linkProblem("There's no file to unpack at the path the link gives.", query["file"])
             }
@@ -187,6 +193,9 @@ final class AppModel: ObservableObject {
                 UnpackModel.shared.unpack()
             }
         case "copy":
+            if PackModel.shared.isLocked || CopyModel.shared.isCopying {
+                return linkProblem("OneFile is busy right now. Wait for the current job to finish or stop it first.", nil)
+            }
             guard let folder = path("folder"), PackModel.shared.setSource(folder) else {
                 return linkProblem("There's no folder to copy at the path the link gives.", query["folder"])
             }

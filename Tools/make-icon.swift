@@ -167,6 +167,7 @@ iconutil.arguments = ["-c", "icns", iconset.path, "-o", output]
 try iconutil.run()
 iconutil.waitUntilExit()
 guard iconutil.terminationStatus == 0 else {
+    try? FileManager.default.removeItem(at: iconset)
     print("iconutil failed")
     exit(1)
 }

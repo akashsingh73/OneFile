@@ -151,8 +151,15 @@ final class Comparer: @unchecked Sendable {
     private func compareFolder(_ relative: String, _ pending: inout [(String, Int64)]) -> [String] {
         let a = list(first.path, relative, pair: pairFirst)
         let b = list(second.path, relative, pair: pairSecond)
-        if let error = a.error ?? b.error {
-            problem(relative.isEmpty ? "(the top)" : relative, "Couldn't read this folder: \(Packer.message(error)).")
+        if a.error != nil || b.error != nil {
+            let folder = relative.isEmpty ? "(the top)" : relative
+            if let error = a.error {
+                problem(folder, "Couldn't read the first folder: \(Packer.message(error)).")
+            }
+            if let error = b.error {
+                problem(folder, "Couldn't read the second folder: \(Packer.message(error)).")
+            }
+            return []
         }
         var byKey: [String: FolderEntry] = [:]
         for entry in b.entries { byKey[Self.key(entry.name)] = entry }
@@ -184,10 +191,11 @@ final class Comparer: @unchecked Sendable {
                     same += 1
                 }
             case .symlink:
-                if Packer.linkTarget(first.path + "/" + path) == Packer.linkTarget(second.path + "/" + path) {
-                    same += 1
+                if let left = Packer.linkTarget(first.path + "/" + path),
+                   let right = Packer.linkTarget(second.path + "/" + path) {
+                    if left == right { same += 1 } else { add(path, .link, folder: false) }
                 } else {
-                    add(path, .link, folder: false)
+                    problem(path, "Couldn't read this symbolic link to compare it.")
                 }
             case .fifo, .other:
                 same += 1
@@ -268,8 +276,9 @@ final class Comparer: @unchecked Sendable {
         forgetCached(fb)
         while true {
             let ga = readFull(fa, left, size)
+            if ga < 0 { return .failed(errno) }
             let gb = readFull(fb, right, size)
-            if ga < 0 || gb < 0 { return .failed(errno) }
+            if gb < 0 { return .failed(errno) }
             if ga != gb || memcmp(left, right, ga) != 0 { return .different }
             if ga < size { return .same }
         }

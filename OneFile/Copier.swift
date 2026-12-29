@@ -178,6 +178,8 @@ final class Copier: @unchecked Sendable {
     private let firstNames = Locked([FileID: String]())
     /// Each copied file's SHA-256, worked out while copying, to check the copy against (verifying).
     private let digests = Locked([String: [UInt8]]())
+    /// Files whose owner-read bit must be dropped after `verifyCopies()` finishes reading them back.
+    private let deferredModes = Locked<[(path: String, mode: mode_t)]>([])
     /// What the copy has that the original doesn't (mirroring). Walker only, then the end.
     private var extras: [Extra] = []
     private let readAhead = DispatchQueue(label: "OneFile.readAhead", qos: Work.dispatchQoS)
@@ -239,7 +241,7 @@ final class Copier: @unchecked Sendable {
         let fm = FileManager.default
         var isFolder: ObjCBool = false
         for candidate in stagingCandidates(name, in: folder) {
-            guard fm.fileExists(atPath: candidate.path, isDirectory: &isFolder) else { break }
+            guard fm.fileExists(atPath: candidate.path, isDirectory: &isFolder) else { continue }
             if isFolder.boolValue, marker(candidate.path) == source.path { return .stopped(candidate) }
         }
         let plain = folder.appendingPathComponent(name)
@@ -382,17 +384,18 @@ final class Copier: @unchecked Sendable {
         var verified: Int64 = 0, mismatched: Int64 = 0
         if options.verify && !plan.clone {
             (verified, mismatched) = verifyCopies()
+            applyDeferredModes()
             if isStopped { return endEarly(started) }
         }
 
         var destination = URL(fileURLWithPath: rootPath)
         if case .new(let folder, let name) = target {
-            removexattr(rootPath, Self.markerName, XATTR_NOFOLLOW)
             guard let placed = Self.place(rootPath, in: folder, name: name) else {
                 let code = errno
                 finish()
                 return .failed("Everything is copied, in “\(destination.lastPathComponent)”, but it couldn't be renamed “\(name)”: \(Packer.message(code)).", destination)
             }
+            removexattr(placed.path, Self.markerName, XATTR_NOFOLLOW)
             destination = placed
         }
         finish()
@@ -435,17 +438,17 @@ final class Copier: @unchecked Sendable {
     private func prepare() -> Result<(path: String, resumed: Bool), CopyError> {
         switch target {
         case .update(let folder):
-            if let problem = Self.problem(copying: source, into: folder.deletingLastPathComponent()) {
+            var info = stat()
+            guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+                return .failure(CopyError(message: "“\(folder.lastPathComponent)” isn't a folder any more."))
+            }
+            if let problem = Self.problem(copying: source, into: folder) {
                 return .failure(CopyError(message: problem))
             }
             let into = Self.realPath(folder.path)
             let from = Self.realPath(source.path)
             if into == from || from.hasPrefix(into + "/") {
                 return .failure(CopyError(message: "That's the folder being copied, or holds it. Pick another place."))
-            }
-            var info = stat()
-            guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
-                return .failure(CopyError(message: "“\(folder.lastPathComponent)” isn't a folder any more."))
             }
             return .success((folder.path, false))
         case .new(let folder, let name):
@@ -592,11 +595,11 @@ final class Copier: @unchecked Sendable {
                     // a link: then nothing is "there", and copying it will say why).
                     let fd = path.isEmpty ? dup(root) : openat(root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
                     if fd >= 0 {
-                        close(fd)
-                        FolderReader.read(path.isEmpty ? rootPath : rootPath + "/" + path) { entries in
+                        FolderReader.read(fd: fd) { entries in
                             for item in entries { there[key(item.name)] = item }
                             return true
                         }
+                        close(fd)
                     }
                     if options.mirror && !there.isEmpty { noteExtras(in: folder.diskPath, at: path, there, rules, key) }
                 }
@@ -703,9 +706,13 @@ final class Copier: @unchecked Sendable {
     private func noteExtras(in source: String, at path: String, _ there: [String: FolderEntry], _ rules: WalkRules,
                             _ key: (String) -> String) {
         var names = Set<String>()
-        FolderReader.read(source) { entries in
+        let code = FolderReader.read(source) { entries in
             for entry in entries { names.insert(key(entry.name)) }
             return true
+        }
+        guard code == 0 else {
+            problem(path.isEmpty ? "(the top)" : path, "Couldn't read this folder to check for extra files: \(Packer.message(code)).")
+            return
         }
         let sidecars = !(destinationDrive?.nativeAttributes ?? true)
         for (name, item) in there where !names.contains(name) {
@@ -925,6 +932,7 @@ final class Copier: @unchecked Sendable {
                     }
                     guard index < list.count else { return }
                     gate.wait()
+                    if isStopped { return }
                     let (path, digest) = list[index]
                     let fd = openat(root, path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
                     var matched = false
@@ -1128,8 +1136,11 @@ final class Copier: @unchecked Sendable {
         var info = stat()
         guard fstat(input, &info) == 0, info.st_size > 0, info.st_size <= 64 << 20 else { return }
         var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
-        let count = bytes.withUnsafeMutableBytes { read(input, $0.baseAddress, $0.count) }
-        guard count == bytes.count else { return }
+        let count = bytes.withUnsafeMutableBytes { Comparer.readFull(input, $0.baseAddress!, $0.count) }
+        guard count == bytes.count else {
+            problem(path, "Couldn't read all of this file's Mac details (._ file).")
+            return
+        }
         let attributes = bytes.withUnsafeBytes { AppleDouble.attributes($0) }
         if let attributes { AppleDouble.apply(attributes, to: fd) }
     }
@@ -1140,10 +1151,29 @@ final class Copier: @unchecked Sendable {
     private func finishFile(_ fd: Int32, _ job: CopyJob) {
         let wanted = job.mode & 0o777
         if !windowsFormat, (wanted | 0o200) & ~Unpacker.umaskBits != wanted {
-            fchmod(fd, mode_t(wanted))
+            if options.verify && !plan.clone && wanted & 0o400 == 0 {
+                // Keep owner-read until verifyCopies finishes, then apply the exact mode.
+                fchmod(fd, mode_t(wanted | 0o400))
+                deferredModes.withLock { $0.append((job.path, mode_t(wanted))) }
+            } else {
+                fchmod(fd, mode_t(wanted))
+            }
         }
         if job.flags & UInt32(UF_HIDDEN) != 0 { fchflags(fd, UInt32(UF_HIDDEN)) }
         Self.setDates(fd, modified: job.modified, created: job.created)
+    }
+
+    private func applyDeferredModes() {
+        let pending = deferredModes.withLock { list -> [(path: String, mode: mode_t)] in
+            defer { list.removeAll() }
+            return list
+        }
+        for item in pending {
+            let fd = item.path.withCString { openat(root, $0, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+            guard fd >= 0 else { continue }
+            fchmod(fd, item.mode)
+            close(fd)
+        }
     }
 
     /// Sets the modification date, and the creation date when there is one.
@@ -1243,11 +1273,22 @@ final class Copier: @unchecked Sendable {
             }
             let (folder, leaf) = split(job.path)
             let fd = openFolder(folder)
-            guard fd >= 0 else { continue }
+            guard fd >= 0 else {
+                problem(job.path, "Couldn't open its folder to make a hard link: \(Packer.message(errno)).")
+                continue
+            }
             var result = linkat(root, first, fd, leaf, 0)
             if result != 0 && errno == EEXIST && job.replace {
-                unlinkat(fd, leaf, 0)
-                result = linkat(root, first, fd, leaf, 0)
+                var firstStat = stat(), leafStat = stat()
+                let sameFile = fstatat(root, first, &firstStat, AT_SYMLINK_NOFOLLOW) == 0
+                    && fstatat(fd, leaf, &leafStat, AT_SYMLINK_NOFOLLOW) == 0
+                    && firstStat.st_dev == leafStat.st_dev && firstStat.st_ino == leafStat.st_ino
+                if sameFile {
+                    result = 0
+                } else {
+                    unlinkat(fd, leaf, 0)
+                    result = linkat(root, first, fd, leaf, 0)
+                }
             }
             let code = errno
             close(fd)
@@ -1274,7 +1315,16 @@ final class Copier: @unchecked Sendable {
             guard !isStopped, ensureFolder(parent(pipe.path)) else { continue }
             let (folder, leaf) = split(pipe.path)
             let fd = openFolder(folder)
-            guard fd >= 0 else { continue }
+            guard fd >= 0 else {
+                problem(pipe.path, "Couldn't open its folder to make a named pipe: \(Packer.message(errno)).")
+                continue
+            }
+            if pipe.replace && destinationDrive?.isWindowsFormat == true {
+                let drive = destinationDrive?.name ?? "this drive"
+                problem(pipe.path, "Not copied: “\(drive)” (\(destinationDrive?.formatName ?? "")) can't hold named pipes.")
+                close(fd)
+                continue
+            }
             if pipe.replace { unlinkat(fd, leaf, 0) }
             if mkfifoat(fd, leaf, mode_t(pipe.mode & 0o777)) == 0 {
                 var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: Int(pipe.modified), tv_nsec: 0)]

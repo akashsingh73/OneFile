@@ -12,6 +12,7 @@ struct SigV4: Sendable {
     let secretKey: String
     let region: String
     var service = "s3"
+    var sessionToken: String? = nil
 
     /// SHA-256 of nothing: the payload hash of a request without a body.
     static let emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -100,6 +101,9 @@ struct SigV4: Sendable {
         let (day, time) = Self.stamps(date)
         request.setValue(time, forHTTPHeaderField: "x-amz-date")
         request.setValue(payloadHash, forHTTPHeaderField: "x-amz-content-sha256")
+        if let sessionToken, !sessionToken.isEmpty {
+            request.setValue(sessionToken, forHTTPHeaderField: "x-amz-security-token")
+        }
         var headers: [(String, String)] = [("host", Self.host(url))]
         for (name, value) in request.allHTTPHeaderFields ?? [:] {
             let lower = name.lowercased()
@@ -216,6 +220,8 @@ struct S3Bucket: Sendable {
             }
             guard response.status == 200 else { return .failure(Self.problem(response, doing: "list “\(bucket)”")) }
             token = nil
+            var isTruncated = false
+            var nextToken: String?
             var key: String?, size: Int64 = 0, modified: Date?
             func add() {
                 if let key { items.append(CloudItem(key: key, name: (key as NSString).lastPathComponent, size: size, modified: modified)) }
@@ -225,17 +231,20 @@ struct S3Bucket: Sendable {
             }
             for leaf in XMLLeaves.parse(response.body) {
                 switch (leaf.parent, leaf.name) {
-                case ("Contents", "Key"):
-                    add()
-                    key = leaf.text
+                case ("Contents", "Key"): key = leaf.text
                 case ("Contents", "Size"): size = Int64(leaf.text) ?? 0
                 case ("Contents", "LastModified"):
                     modified = dates.date(from: leaf.text) ?? ISO8601DateFormatter().date(from: leaf.text)
-                case (_, "NextContinuationToken"): token = leaf.text
+                case ("", "Contents"), ("ListBucketResult", "Contents"):
+                    add()
+                case (_, "IsTruncated"): isTruncated = leaf.text.lowercased() == "true"
+                case (_, "NextContinuationToken"):
+                    if !leaf.text.isEmpty { nextToken = leaf.text }
                 default: break
                 }
             }
             add()
+            token = isTruncated ? nextToken : nil
         } while token != nil
         return .success(items)
     }
@@ -266,7 +275,12 @@ struct S3Bucket: Sendable {
     func finishUpload(_ key: String, uploadID: String, tags: [String]) -> Result<Void, CloudError> {
         var xml = "<CompleteMultipartUpload>"
         for (index, tag) in tags.enumerated() {
-            let escaped = tag.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
+            let escaped = tag
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&apos;")
             xml += "<Part><PartNumber>\(index + 1)</PartNumber><ETag>\(escaped)</ETag></Part>"
         }
         xml += "</CompleteMultipartUpload>"
@@ -338,7 +352,9 @@ final class XMLLeaves: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {
         stack.removeLast()
-        leaves.append(Leaf(parent: stack.last ?? "", name: elementName, text: text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let preserve = elementName == "Key" || elementName == "NextContinuationToken"
+        let value = preserve ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
+        leaves.append(Leaf(parent: stack.last ?? "", name: elementName, text: value))
         text = ""
     }
 }

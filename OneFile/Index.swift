@@ -121,7 +121,7 @@ struct ArchiveIndex: Sendable {
         var index = ArchiveIndex()
         guard let tarSize = i64(), let count = i64(), count >= 0, count < 1 << 32 else { return nil }
         index.tarSize = tarSize
-        index.entries.reserveCapacity(Int(min(count, 10_000_000)))
+        index.entries.reserveCapacity(Int(min(count, 65_536)))
         for number in 0..<Int(count) {
             guard let path = text(), let kindByte = u8(), let kind = Kind(rawValue: kindByte),
                   let header = i64(), let data = i64(), let size = i64(), let modified = i64(), let mode = u32(),
@@ -157,8 +157,9 @@ struct ArchiveIndex: Sendable {
     static func fromContainer<C: Collection>(_ bytes: C) -> ArchiveIndex? where C.Element == UInt8 {
         let bytes = Array(bytes)
         guard bytes.count > 12, Array(bytes.prefix(4)) == Array("OFIX".utf8) else { return nil }
-        let length = Int(bytes[4..<12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
-        guard length > 0, length < 1 << 34 else { return nil }
+        let rawLength = bytes[4..<12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        guard rawLength > 0, rawLength <= 1 << 30 else { return nil }
+        let length = Int(rawLength)
         var raw = [UInt8](repeating: 0, count: length)
         let count = bytes[12...].withContiguousStorageIfAvailable { input in
             raw.withUnsafeMutableBufferPointer { output in
@@ -192,7 +193,16 @@ struct ArchiveIndex: Sendable {
     }
 
     static func crc(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
-        UInt32(truncatingIfNeeded: crc32(0, bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), uInt(bytes.count)))
+        guard let base = bytes.baseAddress else { return 0 }
+        var sum = crc32(0, nil, 0)
+        var offset = 0
+        let step = 1 << 30
+        while offset < bytes.count {
+            let take = min(step, bytes.count - offset)
+            sum = crc32(sum, base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), uInt(take))
+            offset += take
+        }
+        return UInt32(truncatingIfNeeded: sum)
     }
 
     // MARK: Reading
@@ -217,8 +227,9 @@ struct ArchiveIndex: Sendable {
                   case .success(let chunk) = ArchiveDecoder.decodeXz(file, last) else { return nil }
             found = (Array(UnsafeRawBufferPointer(start: chunk.base, count: chunk.count)), last.offset)
         }
+        let maxStoredSize: Int64 = 512 << 20
         guard let found, let place = parseLocator(found.bytes), place.offset >= 0, place.length > 0,
-              place.offset + place.length <= found.at, place.length < 1 << 34 else { return nil }
+              place.length <= maxStoredSize, place.offset <= found.at, place.length <= found.at - place.offset else { return nil }
         guard let stored = file.bytes(Int(place.length), at: place.offset),
               stored.withUnsafeBytes({ crc($0) }) == place.crc else { return nil }
         // Unwrap the index the way the archive is compressed.
@@ -227,9 +238,9 @@ struct ArchiveIndex: Sendable {
         case .tar:
             index = fromContainer(stored)
         case .gzip:
-            // The index can be bigger than the blocks of the tar stream (millions of files): no
-            // limit but the header's own.
-            guard let member = ArchiveDecoder.indexedMember(Array(stored.prefix(32)), limit: Int(UInt32.max)),
+            // The index can be bigger than the blocks of the tar stream (millions of files), but
+            // still capped to prevent runaway memory allocations from a damaged archive.
+            guard let member = ArchiveDecoder.indexedMember(Array(stored.prefix(32)), limit: Int(maxStoredSize)),
                   case .success(let chunk) = ArchiveDecoder.inflateMember(file, at: place.offset, size: member.size,
                                                                           holds: member.holds) else { return nil }
             index = fromContainer(UnsafeRawBufferPointer(start: chunk.base, count: chunk.count))
@@ -238,7 +249,7 @@ struct ArchiveIndex: Sendable {
             index = fromContainer(payload)
         case .xz:
             guard let stream = ArchiveDecoder.xzStreams(file)?.first(where: { $0.offset == place.offset }),
-                  case .success(let chunk) = ArchiveDecoder.decodeXz(file, stream) else { return nil }
+                  case .success(let chunk) = ArchiveDecoder.decodeXz(file, stream, limit: Int(maxStoredSize)) else { return nil }
             index = fromContainer(UnsafeRawBufferPointer(start: chunk.base, count: chunk.count))
         }
         index?.start = place.offset

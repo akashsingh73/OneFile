@@ -8,7 +8,11 @@ final class DrivesModel: ObservableObject {
     static let shared = DrivesModel()
 
     @Published private(set) var drives: [Drive] = []
-    @Published var selectedID: String?
+    @Published var selectedID: String? {
+        didSet {
+            if selectedID != oldValue { testFailure = nil }
+        }
+    }
     @Published private(set) var free: [String: Int64] = [:]
 
     // Speed test
@@ -143,7 +147,15 @@ final class DrivesModel: ObservableObject {
             let count = Deleter.count(url, stopped: { flag.isSet })
             onMain {
                 let model = DrivesModel.shared
-                guard model.countFlag === flag, let count else { return }
+                guard model.countFlag === flag else { return }
+                guard let count else {
+                    if flag.isSet {
+                        model.deleteStage = .none
+                    } else {
+                        model.deleteStage = .failed("Couldn't count what's in “\(url.lastPathComponent)”.")
+                    }
+                    return
+                }
                 if count.items == 0 && keepFolder {
                     model.deleteStage = .failed("The Trash on “\(model.selected?.name ?? "this drive")” is already empty.")
                 } else {

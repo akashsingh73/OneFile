@@ -37,15 +37,23 @@ enum AppleDouble {
         guard u32(0) == magic, let version = u32(4), version == 0x0002_0000, let count = u16(24) else { return nil }
 
         var attributes: [Attribute] = []
+        var seenFinderInfo = false
+        var seenResourceFork = false
+        var copiedBytes = 0
+        let maxCopiedBytes = bytes.count
         for index in 0..<Int(count) {
             let at = 26 + index * 12
             guard let type = u32(at), let offset = u32(at + 4), let length = u32(at + 8),
-                  Int(offset) + Int(length) <= bytes.count else { return nil }
-            let start = Int(offset), size = Int(length)
+                  let start = Int(exactly: offset), let size = Int(exactly: length),
+                  start <= bytes.count, size <= bytes.count - start else { return nil }
+            let end = start + size
             switch type {
             case finderInfo:
-                guard size >= 32, let info = slice(start, 32) else { return nil }
+                guard !seenFinderInfo, size >= 32, let info = slice(start, 32) else { return nil }
+                seenFinderInfo = true
                 if info.contains(where: { $0 != 0 }) {
+                    copiedBytes += info.count
+                    guard copiedBytes <= maxCopiedBytes else { return nil }
                     attributes.append(Attribute(name: "com.apple.FinderInfo", value: info))
                 }
                 // Extended attributes follow the Finder info, after two bytes of padding.
@@ -54,20 +62,29 @@ enum AppleDouble {
                 guard let total = u16(header + 34) else { return nil }
                 var entry = header + 36
                 for _ in 0..<Int(total) {
-                    guard let valueOffset = u32(entry), let valueLength = u32(entry + 4),
-                          entry + 11 <= bytes.count else { return nil }
+                    guard entry <= end, end - entry >= 11,
+                          let valueOffset = u32(entry), let valueLength = u32(entry + 4),
+                          let vStart = Int(exactly: valueOffset), let vLength = Int(exactly: valueLength) else { return nil }
                     let nameLength = Int(bytes[entry + 10])
-                    guard nameLength > 0, let nameBytes = slice(entry + 11, nameLength),
-                          let value = slice(Int(valueOffset), Int(valueLength)) else { return nil }
+                    let paddedEntry = (11 + nameLength + 3) & ~3
+                    guard nameLength > 0, paddedEntry <= end - entry,
+                          let nameBytes = slice(entry + 11, nameLength) else { return nil }
+                    // Values must lie within the descriptor and not exceed total input size.
+                    guard vStart <= end, vLength <= end - vStart,
+                          copiedBytes + vLength <= maxCopiedBytes,
+                          let value = slice(vStart, vLength) else { return nil }
+                    copiedBytes += vLength
                     // The name ends in a NUL, counted in its length.
                     let name = String(decoding: nameBytes.prefix { $0 != 0 }, as: UTF8.self)
                     if !name.isEmpty { attributes.append(Attribute(name: name, value: value)) }
-                    // Each entry's length is rounded up to a multiple of four.
-                    entry += (11 + nameLength + 3) & ~3
+                    entry += paddedEntry
                 }
             case resourceFork:
+                guard !seenResourceFork else { return nil }
+                seenResourceFork = true
                 guard size > 0 else { continue }
-                guard let fork = slice(start, size) else { return nil }
+                copiedBytes += size
+                guard copiedBytes <= maxCopiedBytes, let fork = slice(start, size) else { return nil }
                 attributes.append(Attribute(name: "com.apple.ResourceFork", value: fork))
             default:
                 continue

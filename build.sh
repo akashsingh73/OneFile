@@ -44,7 +44,7 @@ zstd_library "$ARCH" "$MIN_MACOS" "$SDK"
 
 echo "Compiling $APP_NAME $VERSION for $ARCH (macOS $MIN_MACOS or later)…"
 if ! xcrun swiftc \
-  -O -wmo -swift-version 5 -parse-as-library \
+  -O -wmo -swift-version 6 -parse-as-library \
   -sdk "$SDK" \
   -target "$ARCH-apple-macos$MIN_MACOS" \
   -module-name "$APP_NAME" \
@@ -64,7 +64,7 @@ for file in OneFile/*.swift; do
 done
 echo "Compiling the onefile command…"
 if ! xcrun swiftc \
-  -O -wmo -swift-version 5 \
+  -O -wmo -swift-version 6 \
   -sdk "$SDK" \
   -target "$ARCH-apple-macos$MIN_MACOS" \
   -module-name "$APP_NAME" \
@@ -200,11 +200,18 @@ echo "Built $APP"
 
 TARGET="$APP"
 if [[ $INSTALL -eq 1 ]]; then
-  # Replacing the app while it runs can crash the running copy, so quit it first.
+  # Ask the running app to quit cleanly (so confirmQuit runs) and wait for it to exit.
   if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
     echo "Quitting the running $APP_NAME…"
-    pkill -x "$APP_NAME" || true
-    sleep 1
+    osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      pgrep -x "$APP_NAME" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+      echo "$APP_NAME is still running (it may be busy or asking to confirm). Quit it and run --install again."
+      exit 1
+    fi
   fi
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP" /Applications/

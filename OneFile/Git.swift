@@ -19,10 +19,12 @@ enum GitIgnore {
     static func ignored(in given: String) -> [String]? {
         guard let git else { return nil }
         let folder = Copier.realPath(given)
-        let inside = run(git, ["-C", folder, "rev-parse", "--is-inside-work-tree"])
+        let safe = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.pager=cat"]
+        let inside = run(git, safe + ["-C", folder, "rev-parse", "--is-inside-work-tree"])
         guard inside.status == 0, String(decoding: inside.output, as: UTF8.self).hasPrefix("true") else { return nil }
         // Paths come relative to `folder`, NUL-separated, folders ending in "/".
-        let listed = run(git, ["-C", folder, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])
+        let listed = run(git, safe + ["-C", folder, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])
         guard listed.status == 0 else { return nil }
         return listed.output.split(separator: 0).compactMap { bytes in
             var path = String(decoding: bytes, as: UTF8.self)

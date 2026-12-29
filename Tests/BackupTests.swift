@@ -160,5 +160,14 @@ extension OneFileTests {
                  "removed, and what's on the drive stays")
         run = onefile(["backup", "remove", "1"])
         c.expect(run.status == 1, "there's nothing to remove")
+
+        // A corrupt Backups.json must never be overwritten with an empty list.
+        let corrupt = Data("{not json".utf8)
+        try? corrupt.write(to: BackupStore.file, options: .atomic)
+        BackupStore.change { rules in
+            rules.append(BackupRule(source: source, driveID: "should-not-write", driveName: "Bad", folder: ""))
+        }
+        c.expect((try? Data(contentsOf: BackupStore.file)) == corrupt, "corrupt backups file is left untouched")
+        try? fm.removeItem(at: BackupStore.file)
     }
 }

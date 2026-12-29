@@ -68,17 +68,20 @@ final class Extractor: @unchecked Sendable {
     }
 
     /// Everything that goes out: each chosen item, and for a folder all that's in it, with the
-    /// path it gets in the destination (from the chosen item's own name down).
+    /// path it gets in the destination (from the chosen item's own name down). Paths that escape
+    /// their folder are left out.
     static func plan(_ chosen: [ArchiveIndex.Entry], in index: ArchiveIndex) -> [(entry: ArchiveIndex.Entry, path: String)] {
         var seen = Set<Int>()
         var out: [(ArchiveIndex.Entry, String)] = []
         for item in chosen.sorted(by: { $0.path < $1.path }) {
-            let trimmed = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-            let parent = trimmed.lastIndex(of: "/").map { String(trimmed[...$0]) } ?? ""
-            let members = item.kind == .folder ? index.entries.filter { $0.path.hasPrefix(item.path) } : [item]
+            guard let itemRelative = Unpacker.sanitize(item.path), !itemRelative.isEmpty else { continue }
+            let parent = itemRelative.lastIndex(of: "/").map { String(itemRelative[...$0]) } ?? ""
+            let isFolder = item.kind == .folder && item.path.hasSuffix("/")
+            let members = isFolder ? index.entries.filter { $0.path.hasPrefix(item.path) } : [item]
             for entry in members where seen.insert(entry.id).inserted {
-                var path = String(entry.path.dropFirst(parent.count))
-                if path.hasSuffix("/") { path.removeLast() }
+                guard let relative = Unpacker.sanitize(entry.path), !relative.isEmpty,
+                      relative.hasPrefix(parent) else { continue }
+                let path = String(relative.dropFirst(parent.count))
                 if !path.isEmpty { out.append((entry, path)) }
             }
         }
@@ -92,47 +95,122 @@ final class Extractor: @unchecked Sendable {
         case .success(let opened): file = opened
         case .failure(let error): return .failed(error.message)
         }
+        let root = open(destination.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else {
+            return .failed("Couldn't open “\(destination.lastPathComponent)”: \(Packer.message(errno)).")
+        }
+        defer { close(root) }
+
         let planned = Self.plan(chosen, in: index)
         // A name taken in the destination gets a number, at the top: nothing is replaced.
         var renamed: [String: String] = [:]
         var made: [URL] = []
-        for (_, path) in planned {
+        for (entry, path) in planned {
             let top = String(path.prefix { $0 != "/" })
             guard renamed[top] == nil else { continue }
             var name = top
             var number = 2
-            let isFolder = path.contains("/") || planned.contains { $0.path == top && $0.entry.kind == .folder }
-            while FileManager.default.fileExists(atPath: destination.appendingPathComponent(name).path) {
+            let isFolder = path.contains("/") || (path == top && entry.kind == .folder)
+            while name.withCString({ var st = stat(); return fstatat(root, $0, &st, AT_SYMLINK_NOFOLLOW) == 0 }) {
                 name = Unpacker.numbered(top, number, isFolder: isFolder)
                 number += 1
             }
             renamed[top] = name
             made.append(destination.appendingPathComponent(name))
         }
-        func target(_ path: String) -> String {
+        func relativeTarget(_ path: String) -> String? {
             let top = String(path.prefix { $0 != "/" })
-            return destination.path + "/" + (renamed[top] ?? top) + path.dropFirst(top.count)
+            let candidate = (renamed[top] ?? top) + path.dropFirst(top.count)
+            guard let clean = Unpacker.sanitize(candidate), !clean.isEmpty, !clean.contains("\0") else { return nil }
+            return clean
+        }
+
+        var knownFolders = Set<String>()
+        func ensureFolder(_ relative: String) -> Bool {
+            var current = ""
+            for component in relative.split(separator: "/") {
+                current = current.isEmpty ? String(component) : current + "/" + component
+                if knownFolders.contains(current) { continue }
+                if current.withCString({ mkdirat(root, $0, 0o755) }) != 0 {
+                    let code = errno
+                    var info = stat()
+                    guard code == EEXIST,
+                          current.withCString({ fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+                          info.st_mode & S_IFMT == S_IFDIR else {
+                        problem(current, code == EEXIST ? "Couldn't make this folder: a file with its name is in the way."
+                                                        : "Couldn't make this folder: \(Packer.message(code)).")
+                        return false
+                    }
+                }
+                knownFolders.insert(current)
+            }
+            return true
+        }
+        func ensureParent(_ relative: String) -> Bool {
+            guard let slash = relative.lastIndex(of: "/") else { return true }
+            return ensureFolder(String(relative[..<slash]))
         }
 
         var mismatched: Int64 = 0
+        var symlinks: [(path: String, relative: String, target: String)] = []
         let byPath = Dictionary(index.entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        // In the order they are in the archive, so each block is read once.
+        // In the order they are in the archive, so each block is read once. Symbolic links wait
+        // until the end so nothing extracted after can be written through them.
         for (entry, path) in planned.sorted(by: { $0.entry.data < $1.entry.data }) {
             if isStopped { return .stopped }
-            let out = target(path)
-            try? FileManager.default.createDirectory(atPath: (out as NSString).deletingLastPathComponent,
-                                                     withIntermediateDirectories: true)
+            guard let relative = relativeTarget(path) else {
+                problem(path, "Left out: its path leads outside the folder.")
+                continue
+            }
             switch entry.kind {
             case .folder:
-                mkdir(out, mode_t(entry.mode & 0o777 | 0o700))
+                if ensureFolder(relative), entry.mode & 0o777 != 0o755 {
+                    let fd = relative.withCString { openat(root, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+                    if fd >= 0 {
+                        fchmod(fd, mode_t(entry.mode & 0o777 | 0o700))
+                        close(fd)
+                    }
+                }
             case .symlink:
-                if symlink(entry.link, out) != 0 { problem(path, "Couldn't make this link: \(Packer.message(errno)).") }
+                if entry.link.contains("\0") {
+                    problem(path, "Left out: this link's target isn't valid.")
+                } else {
+                    symlinks.append((path, relative, entry.link))
+                }
             case .fifo:
-                mkfifo(out, mode_t(entry.mode & 0o777))
+                guard ensureParent(relative) else { continue }
+                let (parent, leaf): (String?, String)
+                if let slash = relative.lastIndex(of: "/") {
+                    parent = String(relative[..<slash])
+                    leaf = String(relative[relative.index(after: slash)...])
+                } else {
+                    parent = nil
+                    leaf = relative
+                }
+                let folder = parent.map { $0.withCString { openat(root, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) } }
+                    ?? dup(root)
+                guard folder >= 0 else {
+                    problem(path, "Couldn't open this folder: \(Packer.message(errno)).")
+                    continue
+                }
+                if leaf.withCString({ mkfifoat(folder, $0, mode_t(entry.mode & 0o777)) }) != 0 {
+                    problem(path, "Couldn't make this pipe: \(Packer.message(errno)).")
+                }
+                close(folder)
             case .file, .hardLink:
                 // A hard link's data is its first name's.
-                let source = entry.kind == .hardLink ? byPath[entry.link] ?? entry : entry
-                switch write(source, to: out, file) {
+                let source: ArchiveIndex.Entry
+                if entry.kind == .hardLink {
+                    guard let found = byPath[entry.link], found.kind == .file else {
+                        problem(path, "Couldn't take this out: its original file isn't in the archive index.")
+                        continue
+                    }
+                    source = found
+                } else {
+                    source = entry
+                }
+                guard ensureParent(relative) else { continue }
+                switch write(source, to: relative, in: root, file) {
                 case .ok:
                     state.withLock { s in
                         s.progress.files += 1
@@ -141,11 +219,38 @@ final class Extractor: @unchecked Sendable {
                     }
                 case .mismatch:
                     mismatched += 1
+                    state.withLock { s in
+                        s.progress.files += 1
+                        s.progress.bytes += source.size
+                        s.progress.current = path
+                    }
                     problem(path, "Taken out, but it doesn't match the SHA-256 recorded when it was packed: the archive is damaged here.")
                 case .failed(let message):
                     problem(path, message)
                 }
             }
+        }
+        // Symbolic links last, inside folders opened with O_NOFOLLOW_ANY.
+        for link in symlinks {
+            if isStopped { return .stopped }
+            guard ensureParent(link.relative) else { continue }
+            let (parent, leaf): (String?, String)
+            if let slash = link.relative.lastIndex(of: "/") {
+                parent = String(link.relative[..<slash])
+                leaf = String(link.relative[link.relative.index(after: slash)...])
+            } else {
+                parent = nil
+                leaf = link.relative
+            }
+            let folder = parent.map { $0.withCString { openat(root, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) } }
+                ?? dup(root)
+            guard folder >= 0 else {
+                problem(link.path, "Couldn't make this link: \(Packer.message(errno)).")
+                continue
+            }
+            let result = leaf.withCString { name in link.target.withCString { symlinkat($0, folder, name) } }
+            if result != 0 { problem(link.path, "Couldn't make this link: \(Packer.message(errno)).") }
+            close(folder)
         }
         if isStopped { return .stopped }
         return state.withLock { s in
@@ -156,8 +261,10 @@ final class Extractor: @unchecked Sendable {
 
     private enum Written { case ok, mismatch, failed(String) }
 
-    private func write(_ entry: ArchiveIndex.Entry, to path: String, _ file: InputFile) -> Written {
-        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(entry.mode & 0o777 | 0o600))
+    private func write(_ entry: ArchiveIndex.Entry, to relative: String, in root: Int32, _ file: InputFile) -> Written {
+        let fd = relative.withCString {
+            openat(root, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, mode_t(entry.mode & 0o777 | 0o600))
+        }
         guard fd >= 0 else { return .failed("Couldn't make it: \(Packer.message(errno)).") }
         var hasher = SHA256()
         var done: Int64 = 0
@@ -167,20 +274,20 @@ final class Extractor: @unchecked Sendable {
         while done < entry.size {
             if isStopped {
                 close(fd)
-                unlink(path)
+                _ = relative.withCString { unlinkat(root, $0, 0) }
                 return .failed("Stopped.")
             }
             let count = Int(min(Int64(piece), entry.size - done))
             guard read(entry.data + done, count, into: buffer, file) else {
                 close(fd)
-                unlink(path)
+                _ = relative.withCString { unlinkat(root, $0, 0) }
                 return .failed("Couldn't read it from the archive.")
             }
             hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
             guard Unpacker.writeAll(fd, buffer, count) else {
                 let code = errno
                 close(fd)
-                unlink(path)
+                _ = relative.withCString { unlinkat(root, $0, 0) }
                 return .failed("Couldn't write it: \(Packer.message(code)).")
             }
             done += Int64(count)
@@ -213,9 +320,14 @@ final class Extractor: @unchecked Sendable {
 
     private func decoded(_ block: (index: Int, start: Int64, end: Int64), _ file: InputFile) -> Chunk? {
         if let cached, cached.index == block.index { return cached.chunk }
-        let holds = Int((block.index + 1 < index.blocks.count ? index.blocks[block.index + 1].tar : index.tarSize)
-                        - index.blocks[block.index].tar)
-        let size = Int(block.end - block.start)
+        let tarEnd = block.index + 1 < index.blocks.count ? index.blocks[block.index + 1].tar : index.tarSize
+        let tarStart = index.blocks[block.index].tar
+        let holds64 = tarEnd - tarStart
+        let size64 = block.end - block.start
+        guard block.start >= 0, size64 > 0, size64 <= Int64(ArchiveDecoder.largestPiece),
+              holds64 >= 0, holds64 <= Int64(ArchiveDecoder.largestPiece) else { return nil }
+        let holds = Int(holds64)
+        let size = Int(size64)
         let result: Result<Chunk, DecodeError>
         switch format {
         case .gzip:
@@ -290,7 +402,12 @@ final class ArchiveChecker: @unchecked Sendable {
         case .failure(let error): return .failed(error.message)
         }
         let decoding = ArchiveDecoder.start(file, format: format)
-        state.withLock { $0.pipeline = decoding.pipeline }
+        defer { decoding.pipeline.stop() }
+        let alreadyStopped = state.withLock { s -> Bool in
+            s.pipeline = decoding.pipeline
+            return s.stopped
+        }
+        if alreadyStopped { return .stopped }
         let files = index.entries.filter { $0.kind == .file && !$0.digest.isEmpty }.sorted { $0.data < $1.data }
         var next = 0
         var hasher = SHA256()

@@ -82,27 +82,53 @@ enum BackupStore {
 
     static var file: URL { folder.appendingPathComponent("Backups.json") }
 
-    static func load() -> [BackupRule] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
+    enum LoadResult {
+        case loaded([BackupRule])
+        case missing
+        case failed
+    }
+
+    static func loadResult() -> LoadResult {
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
+        } catch {
+            return .failed
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([BackupRule].self, from: data)) ?? []
+        guard let rules = try? decoder.decode([BackupRule].self, from: data) else { return .failed }
+        return .loaded(rules)
+    }
+
+    static func load() -> [BackupRule] {
+        if case .loaded(let rules) = loadResult() { return rules }
+        return []
     }
 
     /// Changes the backups and saves them, under a lock: the app and a backup running in the
-    /// background may both be changing them. Returns them as they are after.
+    /// background may both be changing them. Returns them as they are after. Refuses to overwrite
+    /// an existing file that couldn't be read or decoded, so a corrupt file can't wipe all rules.
     @discardableResult
     static func change(_ body: (inout [BackupRule]) -> Void) -> [BackupRule] {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let lock = open(folder.appendingPathComponent("Backups.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
-        if lock >= 0 { flock(lock, LOCK_EX) }
-        defer {
-            if lock >= 0 {
-                flock(lock, LOCK_UN)
-                close(lock)
-            }
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else {
+            if lock >= 0 { close(lock) }
+            return load()
         }
-        var rules = load()
+        defer {
+            flock(lock, LOCK_UN)
+            close(lock)
+        }
+        var rules: [BackupRule]
+        switch loadResult() {
+        case .loaded(let loaded): rules = loaded
+        case .missing: rules = []
+        case .failed: return []
+        }
         body(&rules)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

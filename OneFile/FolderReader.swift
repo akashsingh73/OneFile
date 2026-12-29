@@ -74,14 +74,34 @@ enum FolderReader {
     /// Hands what's in the folder at `path` to `handle`, a batch at a time, until `handle` returns
     /// false. Returns 0 once it has read everything (or was told to stop), else the error that stopped it.
     @discardableResult
-    static func read(_ path: String, _ handle: ([FolderEntry]) -> Bool) -> Int32 {
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    static func read(_ path: String, noFollow: Bool = false, _ handle: ([FolderEntry]) -> Bool) -> Int32 {
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (noFollow ? O_NOFOLLOW : 0)
+        let fd = open(path, flags)
         guard fd >= 0 else { return errno }
         defer { close(fd) }
         switch readInBulk(fd, handle) {
         case .done: return 0
         case .failed(let code): return code
         case .unsupported: return readOneByOne(path, handle)
+        }
+    }
+
+    /// Reads entries from an already-opened directory descriptor (does not close `fd`).
+    @discardableResult
+    static func read(fd: Int32, _ handle: ([FolderEntry]) -> Bool) -> Int32 {
+        switch readInBulk(fd, handle) {
+        case .done: return 0
+        case .failed(let code): return code
+        case .unsupported:
+            let copy = dup(fd)
+            guard copy >= 0 else { return errno }
+            guard let dir = fdopendir(copy) else {
+                let code = errno
+                close(copy)
+                return code
+            }
+            defer { closedir(dir) }
+            return readDir(dir, handle)
         }
     }
 
@@ -188,6 +208,10 @@ enum FolderReader {
     private static func readOneByOne(_ path: String, _ handle: ([FolderEntry]) -> Bool) -> Int32 {
         guard let dir = opendir(path) else { return errno }
         defer { closedir(dir) }
+        return readDir(dir, handle)
+    }
+
+    private static func readDir(_ dir: UnsafeMutablePointer<DIR>, _ handle: ([FolderEntry]) -> Bool) -> Int32 {
         let fd = dirfd(dir)
         var entries: [FolderEntry] = []
         while true {

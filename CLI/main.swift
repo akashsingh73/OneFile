@@ -434,11 +434,11 @@ enum Command {
             }
             out += "\n"
             if out.utf8.count > 1 << 16 {
-                FileHandle.standardOutput.write(Data(out.utf8))
+                writeFD(STDOUT_FILENO, out)
                 out = ""
             }
         }
-        FileHandle.standardOutput.write(Data(out.utf8))
+        writeFD(STDOUT_FILENO, out)
         print("\(Command.files(files)) (\(size(total))) in \(Format.count(folders)) \(folders == 1 ? "folder" : "folders").")
         return 0
     }
@@ -598,9 +598,9 @@ enum Command {
         if let refusal = Deleter.refusal(folder) { fail(refusal) }
         if !arguments.flags.contains("yes") {
             guard isatty(STDIN_FILENO) != 0 else { fail("Add --yes to delete without being asked.") }
-            if isatty(STDERR_FILENO) != 0 { FileHandle.standardError.write(Data("Counting…".utf8)) }
+            if isatty(STDERR_FILENO) != 0 { writeFD(STDERR_FILENO, "Counting…") }
             let count = Deleter.count(folder) { false }
-            if isatty(STDERR_FILENO) != 0 { FileHandle.standardError.write(Data("\r\u{1B}[K".utf8)) }
+            if isatty(STDERR_FILENO) != 0 { writeFD(STDERR_FILENO, "\r\u{1B}[K") }
             guard let count else { fail("Couldn't count what's in “\(folder.path)”.") }
             guard confirm("Delete “\(folder.path)” for good: \(Format.items(count.items)), \(size(count.bytes))? It can't be undone.") else {
                 return 1
@@ -979,11 +979,14 @@ enum Command {
         arguments.allow(flags: ["path-style"], options: ["service", "bucket", "region", "endpoint", "account", "folder", "key-id", "client-id"])
         guard arguments.positional.count == 2 else { usageError("cloud add takes a name for the account") }
         let name = arguments.positional[1]
-        guard !name.contains("/"), !name.contains(":") else { usageError("an account's name can't have / or : in it") }
+        guard !name.isEmpty, !name.contains("/"), !name.contains(":") else {
+            usageError("an account's name must not be empty or have / or : in it")
+        }
         if CloudStore.named(name) != nil { fail("There's an account called “\(name)” already.") }
         var account = CloudAccount(name: name)
         if let folder = arguments.options["folder"] { account.folder = folder }
-        let secret = ProcessInfo.processInfo.environment["ONEFILE_CLOUD_SECRET"]
+        let rawSecret = ProcessInfo.processInfo.environment["ONEFILE_CLOUD_SECRET"]
+        let secret = (rawSecret?.isEmpty == false) ? rawSecret : nil
         switch arguments.options["service"]?.lowercased() ?? "aws" {
         case "google-drive", "googledrive", "drive", "gdrive":
             guard let clientID = arguments.options["client-id"] else {
@@ -1047,9 +1050,9 @@ enum Command {
         }
         let live = isatty(STDERR_FILENO) != 0
         while done.wait(timeout: .now() + 0.25) == .timedOut {
-            if live { FileHandle.standardError.write(Data(("\r\u{1B}[K" + status()).utf8)) }
+            if live { writeFD(STDERR_FILENO, "\r\u{1B}[K" + status()) }
         }
-        if live { FileHandle.standardError.write(Data("\r\u{1B}[K".utf8)) }
+        if live { writeFD(STDERR_FILENO, "\r\u{1B}[K") }
         Interrupt.onControlC(nil)
         return result.withLock { $0 }!
     }
@@ -1061,14 +1064,35 @@ enum Command {
 
     static func report(_ line: String) {
         if reportToStandardError.withLock({ $0 }) {
-            FileHandle.standardError.write(Data((line + "\n").utf8))
+            writeFD(STDERR_FILENO, line + "\n")
         } else {
             print(line)
         }
     }
 
+    static func writeFD(_ fd: Int32, _ text: String) {
+        guard !text.isEmpty else { return }
+        let bytes = Array(text.utf8)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let wrote = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if wrote > 0 {
+                    offset += wrote
+                } else if wrote < 0 && errno == EINTR {
+                    continue
+                } else if wrote < 0 && errno == EPIPE && fd == STDOUT_FILENO {
+                    exit(0)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
     static func error(_ message: String) {
-        FileHandle.standardError.write(Data(("onefile: " + message + "\n").utf8))
+        writeFD(STDERR_FILENO, "onefile: " + message + "\n")
     }
 
     static func fail(_ message: String) -> Never {
@@ -1113,15 +1137,17 @@ enum Command {
         let units: [(String, Double)] = [("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("KB", 1e3),
                                          ("T", 1e12), ("G", 1e9), ("M", 1e6), ("K", 1e3), ("B", 1)]
         for (unit, factor) in units where upper.hasSuffix(unit) {
-            guard let number = Double(upper.dropLast(unit.count)), number > 0 else { return nil }
-            return Int64(number * factor)
+            guard let number = Double(upper.dropLast(unit.count)), number.isFinite, number > 0 else { return nil }
+            let scaled = number * factor
+            guard scaled.isFinite, scaled >= 1, scaled < Double(Int64.max) else { return nil }
+            return Int64(scaled)
         }
         return Int64(upper)
     }
 
     /// Asks on the terminal; yes only for "y" or "yes".
     static func confirm(_ question: String) -> Bool {
-        FileHandle.standardError.write(Data((question + " [y/N] ").utf8))
+        writeFD(STDERR_FILENO, question + " [y/N] ")
         guard let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
         return answer == "y" || answer == "yes"
     }
@@ -1252,11 +1278,11 @@ enum Interrupt {
                 return stop
             }
             guard let stop else {
-                FileHandle.standardError.write(Data("\n".utf8))
+                Command.writeFD(STDERR_FILENO, "\n")
                 exit(130)
             }
             let clear = isatty(STDERR_FILENO) != 0 ? "\r\u{1B}[K" : ""
-            FileHandle.standardError.write(Data((clear + "Stopping… (Control-C again quits at once)\n").utf8))
+            Command.writeFD(STDERR_FILENO, clear + "Stopping… (Control-C again quits at once)\n")
             stop()
         }
         source.resume()

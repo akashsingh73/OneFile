@@ -187,5 +187,11 @@ extension OneFileTests {
             run = onefile(["pack", tree, "--to", out + "/NoGit", "--git-ignore"])
             c.expect(run.status == 1 && run.errors.contains("Git"), "says so when Git doesn't keep the folder")
         }
+
+        // Phase 2 CLI safety checks: overflowing size strings must fail cleanly with status 2.
+        run = onefile(["pack", tree, "--to", out + "/BadSplit", "--split", "1e300TB"])
+        c.expect(run.status == 2, "overflowing --split fails cleanly with usage error")
+        run = onefile(["pack", tree, "--to", out + "/BadSplit", "--split", "infGB"])
+        c.expect(run.status == 2, "inf --split fails cleanly with usage error")
     }
 }

@@ -66,12 +66,20 @@ enum ThisMac {
         return found.sorted { $0.interface < $1.interface }.map(\.address)
     }
 
-    /// A name another Mac sent, made safe to use as a file name here.
+    /// A name another Mac sent, made safe to use as a file name here (capped under APFS's 255-byte limit).
     static func safeName(_ name: String) -> String {
         var cleaned = String(name.unicodeScalars.filter { $0 != "\0" && $0 != "/" && $0 != ":" }.map(Character.init))
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned == "." || cleaned == ".." { return "Received" }
-        return String(cleaned.prefix(200))
+        var bytes = 0
+        var out = ""
+        for ch in cleaned {
+            let size = String(ch).utf8.count
+            if bytes + size > 240 { break }
+            out.append(ch)
+            bytes += size
+        }
+        return out.isEmpty ? "Received" : out
     }
 }
 
@@ -84,12 +92,23 @@ struct Peer: Identifiable, Hashable, Sendable {
     let kind: String
     let endpoint: NWEndpoint
 
-    /// A Mac typed in by address ("192.168.1.20", or "imac.local:52525").
+    /// A Mac typed in by address ("192.168.1.20", "[fe80::1]:52525", or "imac.local:52525").
     static func manual(_ text: String) -> Peer? {
         var host = text.trimmingCharacters(in: .whitespaces)
         var port = Nearby.port
-        if let colon = host.lastIndex(of: ":"), !host.contains("]"), host.filter({ $0 == ":" }).count == 1,
-           let number = UInt16(host[host.index(after: colon)...]) {
+        if host.hasPrefix("["), let close = host.firstIndex(of: "]") {
+            let inside = String(host[host.index(after: host.startIndex)..<close])
+            let rest = host[host.index(after: close)...]
+            if rest.isEmpty {
+                host = inside
+            } else if rest.hasPrefix(":"), let number = UInt16(rest.dropFirst()), number > 0 {
+                host = inside
+                port = number
+            } else {
+                return nil
+            }
+        } else if let colon = host.lastIndex(of: ":"), !host.contains("]"), host.filter({ $0 == ":" }).count == 1 {
+            guard let number = UInt16(host[host.index(after: colon)...]), number > 0 else { return nil }
             port = number
             host = String(host[..<colon])
         }
@@ -199,7 +218,7 @@ final class Advertiser: @unchecked Sendable {
         case failed(String)
     }
 
-    private let listener = Locked<NWListener?>(nil)
+    private let listener = Locked<(active: NWListener?, generation: UInt64)>((nil, 0))
     private let queue = DispatchQueue(label: "OneFile.listener")
     private let onConnection: @Sendable (NWConnection) -> Void
     private let onStatus: @Sendable (Status) -> Void
@@ -213,14 +232,16 @@ final class Advertiser: @unchecked Sendable {
     /// `advertise` false only listens, without telling the network (for tests).
     func start(advertise: Bool = true) {
         stop()
+        let generation = listener.withLock { $0.generation }
         onStatus(.starting)
-        listen(on: NWEndpoint.Port(rawValue: Nearby.port)!, fallback: true, advertise: advertise)
+        listen(on: NWEndpoint.Port(rawValue: Nearby.port)!, fallback: true, advertise: advertise, generation: generation)
     }
 
-    private func listen(on port: NWEndpoint.Port, fallback: Bool, advertise: Bool) {
+    private func listen(on port: NWEndpoint.Port, fallback: Bool, advertise: Bool, generation: UInt64) {
+        guard listener.withLock({ $0.generation == generation }) else { return }
         guard let listener = try? NWListener(using: Nearby.parameters(), on: port) else {
             if fallback {
-                listen(on: .any, fallback: false, advertise: advertise)
+                listen(on: .any, fallback: false, advertise: advertise, generation: generation)
             } else {
                 onStatus(.failed("Couldn't start listening for other Macs."))
             }
@@ -234,13 +255,14 @@ final class Advertiser: @unchecked Sendable {
         let onStatus = self.onStatus
         let onConnection = self.onConnection
         listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, self.listener.withLock({ $0.generation == generation }) else { return }
             switch state {
             case .ready:
                 onStatus(.ready(port: listener?.port?.rawValue ?? 0))
             case .failed(let error):
                 listener?.cancel()
-                if fallback, let self {
-                    self.listen(on: .any, fallback: false, advertise: advertise)
+                if fallback {
+                    self.listen(on: .any, fallback: false, advertise: advertise, generation: generation)
                 } else {
                     onStatus(Nearby.isDenied(error) ? .denied : .failed(Link.describe(error)))
                 }
@@ -251,15 +273,26 @@ final class Advertiser: @unchecked Sendable {
             }
         }
         listener.newConnectionHandler = { connection in onConnection(connection) }
-        self.listener.withLock { $0 = listener }
+        let start = self.listener.withLock { state -> Bool in
+            guard state.generation == generation else { return false }
+            state.active = listener
+            return true
+        }
+        guard start else {
+            listener.cancel()
+            return
+        }
         listener.start(queue: queue)
     }
 
     func stop() {
-        listener.withLock { listener in
-            listener?.stateUpdateHandler = nil
-            listener?.cancel()
-            listener = nil
+        let old = listener.withLock { state -> NWListener? in
+            state.generation &+= 1
+            let current = state.active
+            state.active = nil
+            return current
         }
+        old?.stateUpdateHandler = nil
+        old?.cancel()
     }
 }

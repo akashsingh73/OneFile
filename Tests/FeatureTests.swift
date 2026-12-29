@@ -583,5 +583,59 @@ extension OneFileTests {
         c.expect(CloudSync.service(for: home + "/Library/CloudStorage/Dropbox/Photos") == "Dropbox", "Dropbox")
         c.expect(CloudSync.service(for: home + "/Library/Mobile Documents/com~apple~CloudDocs/Notes") == "iCloud Drive", "iCloud Drive")
         c.expect(CloudSync.service(for: NSTemporaryDirectory()) == nil, "not a temporary folder")
+
+        // Regression checks for Phase 1 security hardening.
+        let evilEntry = ArchiveIndex.Entry(id: 0, path: "dir/../../escaped.txt", kind: .file, header: 0, data: 0,
+                                           size: 4, modified: 0, mode: 0o644, link: "", digest: [])
+        let folderEntry = ArchiveIndex.Entry(id: 1, path: "dir/", kind: .folder, header: 0, data: 0,
+                                             size: 0, modified: 0, mode: 0o755, link: "", digest: [])
+        var evilIndex = ArchiveIndex()
+        evilIndex.entries = [folderEntry, evilEntry]
+        c.expect(Extractor.plan([folderEntry], in: evilIndex).allSatisfy { !$0.path.contains("..") },
+                 "Extractor.plan drops paths containing '..'")
+
+        let summary = Packer.Summary(output: URL(fileURLWithPath: "/tmp/$(touch pwned)'s.tar.gz"), method: .gzip,
+                                     files: 1, folders: 0, bytes: 1, tarBytes: 512, archiveBytes: 100, seconds: 0.1,
+                                     leftOut: 0, rebuildable: 0, cloudOnly: 0, otherDisks: 0, unsupported: 0,
+                                     changed: 0, problems: [], problemCount: 0)
+        let cmd = PackFinished.command(summary)
+        c.expect(cmd == "tar -xf '$(touch pwned)'\\''s.tar.gz'", "PackFinished.command single-quotes shell metacharacters: \(cmd)")
+
+        // Regression checks for Phase 2 bounds and memory safety.
+        var hugeIndex = Array("OFIX".utf8)
+        hugeIndex += withUnsafeBytes(of: UInt64(0xFFFF_FFFF_FFFF_FFFF).littleEndian) { Array($0) }
+        hugeIndex += [0]
+        c.expect(ArchiveIndex.fromContainer(hugeIndex) == nil, "ArchiveIndex.fromContainer rejects bit-63 length without trapping")
+
+        var dupAppleDouble = [UInt8](repeating: 0, count: 26 + 24 + 64)
+        func writeBE32(_ at: Int, _ v: UInt32) {
+            dupAppleDouble[at] = UInt8((v >> 24) & 0xFF)
+            dupAppleDouble[at + 1] = UInt8((v >> 16) & 0xFF)
+            dupAppleDouble[at + 2] = UInt8((v >> 8) & 0xFF)
+            dupAppleDouble[at + 3] = UInt8(v & 0xFF)
+        }
+        writeBE32(0, AppleDouble.magic)
+        writeBE32(4, 0x0002_0000)
+        dupAppleDouble[24] = 0; dupAppleDouble[25] = 2 // 2 descriptors
+        writeBE32(26, 2); writeBE32(30, 50); writeBE32(34, 64) // resourceFork
+        writeBE32(38, 2); writeBE32(42, 50); writeBE32(46, 64) // duplicate resourceFork
+        c.expect(dupAppleDouble.withUnsafeBytes { AppleDouble.attributes($0) } == nil,
+                 "AppleDouble rejects duplicate resourceFork descriptors")
+
+        // Regression checks for Phase 3 reliability fixes.
+        c.expect(S3Service.guess("https://evilamazonaws.com") == nil, "S3Service.guess rejects spoofed suffix host")
+        c.expect(S3Service.guess("https://bucket.s3.us-east-1.AMAZONAWS.COM") == .aws, "S3Service.guess matches case-insensitively")
+        let xml = Data("<ListBucketResult><Contents><Size>12</Size><Key> leading space.tar </Key></Contents></ListBucketResult>".utf8)
+        let leaves = XMLLeaves.parse(xml)
+        c.expect(leaves.first(where: { $0.name == "Key" })?.text == " leading space.tar ",
+                 "XMLLeaves preserves whitespace in S3 Key")
+        let longEmoji = String(repeating: "📁", count: 100)
+        c.expect(ThisMac.safeName(longEmoji).utf8.count <= 240, "ThisMac.safeName truncates by UTF-8 bytes")
+        c.expect(Peer.manual("[fe80::1]:52526")?.id == "address:fe80::1:52526", "Peer.manual parses bracketed IPv6 with port")
+        c.expect(Peer.manual("192.168.1.5:0") == nil, "Peer.manual rejects port 0")
+        c.expect(CloudPack.pieceSize(for: Packer.Totals(files: 1, folders: 0, bytes: 0, archiveBytes: 100_000_000_000_000), s3: true) == 256 << 20,
+                 "CloudPack.pieceSize caps S3 parts at 256 MB")
+        c.expect(CloudPack.pieceSize(for: Packer.Totals(files: 1, folders: 0, bytes: 0, archiveBytes: 100_000_000_000_000), s3: false) == 16 << 20,
+                 "CloudPack.pieceSize uses floor size for Google Drive")
     }
 }
